@@ -145,6 +145,30 @@ function esc(str = '') {
     .replace(/"/g, '&quot;');
 }
 
+let _lastErrLogMsg = '';
+function reportCmsError(source, message, context = {}, level = 'error') {
+  const msg = String(message || '').trim();
+  if (!msg || msg === _lastErrLogMsg) return;
+  _lastErrLogMsg = msg;
+  setTimeout(() => { if (_lastErrLogMsg === msg) _lastErrLogMsg = ''; }, 3000);
+  if (!state.user || !state.csrf) return;
+  fetch('/api/cms.php', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': state.csrf },
+    body: JSON.stringify({ action: 'log_error', csrf: state.csrf, source, message: msg, context, level }),
+  })
+    .then((r) => r.json())
+    .then((d) => { if (d?.ok && Array.isArray(d.errorLogs)) state.errorLogs = d.errorLogs; })
+    .catch(() => {});
+}
+
+window.addEventListener('error', (ev) => {
+  reportCmsError('window.onerror', ev?.message || 'Unbekannter JS-Fehler', { file: ev?.filename, line: ev?.lineno });
+});
+window.addEventListener('unhandledrejection', (ev) => {
+  reportCmsError('promise.rejection', ev?.reason?.message || String(ev?.reason || 'Unhandled Rejection'));
+});
+
 function toast(msg) {
   let el = document.querySelector('.cms-toast');
   if (!el) {
@@ -155,6 +179,9 @@ function toast(msg) {
   el.textContent = msg;
   clearTimeout(el._t);
   el._t = setTimeout(() => el.remove(), 2800);
+  if (/fehler|fehlgeschlagen|blockiert|error|gesperrt|cooldown|nicht möglich|❌/i.test(String(msg || ''))) {
+    reportCmsError('toast', String(msg));
+  }
 }
 
 function activePagesData() {
@@ -286,6 +313,9 @@ async function loadAll() {
   state.health = data.health || [];
   state.seoGeo = data.seoGeo || {};
   state.hasControlHub = Boolean(data.hasControlHub);
+  state.masterConsent = Boolean(data.masterConsent);
+  state.masterConsentAt = data.masterConsentAt || '';
+  state.errorLogs = data.errorLogs || [];
   state.users = data.users || [];
   state.systemSettings = data.systemSettings || { discord_webhook_url: '', discord_role_id: '', site_url: '' };
   renderApp();
@@ -523,6 +553,7 @@ function renderApp() {
     }
 
     const oidcErr = new URLSearchParams(location.search).get('oidc_error') || '';
+    const resetTokenParam = new URLSearchParams(location.search).get('reset_token') || '';
     const oidcReady = Boolean(state.oidc?.ready);
     const allowLocal = state.oidc?.allowLocal !== false;
 
@@ -538,6 +569,27 @@ function renderApp() {
         </div>
         <div id="cms-login-err" style="color:var(--danger); font-size:12px; display:${!oidcReady && oidcErr ? 'block' : 'none'};">${!oidcReady && oidcErr ? esc(oidcErr) : ''}</div>
         <button type="submit" class="btn ${oidcReady ? 'btn--secondary' : 'btn--primary'}" style="width:100%; margin-top:0.25rem;">Anmelden</button>
+        <button type="button" id="cms-open-reset-btn" style="background:none; border:none; color:var(--fg-muted); font-size:12px; cursor:pointer; padding:0.15rem 0; text-align:center;">
+          Passwort vergessen?
+        </button>
+      </form>
+      <form id="cms-reset-form" style="display:${resetTokenParam ? 'flex' : 'none'}; flex-direction:column; gap:0.8rem; margin-top:0.85rem; padding-top:0.85rem; border-top:1px solid var(--border);">
+        <div style="font-size:12.5px; font-weight:600;">Passwort per E-Mail zurücksetzen</div>
+        <div class="cms-field">
+          <label>Team E-Mail</label>
+          <input type="email" id="cms-reset-email" placeholder="name@gametstudios.media" />
+        </div>
+        <button type="button" id="cms-send-reset-btn" class="btn btn--secondary btn--sm" style="width:100%; justify-content:center;">Reset-Link anfordern</button>
+        <div class="cms-field">
+          <label>Reset-Code (aus E-Mail)</label>
+          <input type="text" id="cms-reset-token" value="${esc(resetTokenParam)}" placeholder="Code einfügen..." />
+        </div>
+        <div class="cms-field">
+          <label>Neues Passwort (mind. 8 Zeichen)</label>
+          <input type="password" id="cms-reset-newpw" placeholder="••••••••" />
+        </div>
+        <div id="cms-reset-msg" style="font-size:12px; color:var(--fg-muted); display:none;"></div>
+        <button type="submit" class="btn btn--primary btn--sm" style="width:100%; justify-content:center;">Neues Passwort speichern</button>
       </form>
     `;
 
@@ -593,6 +645,46 @@ function renderApp() {
         }
       }
     });
+
+    document.getElementById('cms-open-reset-btn')?.addEventListener('click', () => {
+      const f = document.getElementById('cms-reset-form');
+      if (f) f.style.display = f.style.display === 'none' ? 'flex' : 'none';
+    });
+
+    document.getElementById('cms-send-reset-btn')?.addEventListener('click', async () => {
+      const email = (document.getElementById('cms-reset-email')?.value || '').trim();
+      const msgEl = document.getElementById('cms-reset-msg');
+      const res = await fetch('/api/cms.php', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'forgot_password', email }),
+      });
+      const data = await res.json();
+      if (msgEl) {
+        msgEl.style.display = 'block';
+        msgEl.style.color = data.ok ? '#4ade80' : 'var(--danger)';
+        msgEl.textContent = data.ok ? (data.message || 'E-Mail gesendet.') : (data.error || 'Fehler beim Senden');
+      }
+    });
+
+    document.getElementById('cms-reset-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const token = (document.getElementById('cms-reset-token')?.value || '').trim();
+      const password = document.getElementById('cms-reset-newpw')?.value || '';
+      const msgEl = document.getElementById('cms-reset-msg');
+      const res = await fetch('/api/cms.php', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'reset_password', token, password }),
+      });
+      const data = await res.json();
+      if (msgEl) {
+        msgEl.style.display = 'block';
+        msgEl.style.color = data.ok ? '#4ade80' : 'var(--danger)';
+        msgEl.textContent = data.ok ? '✓ Passwort aktualisiert! Du kannst dich jetzt oben anmelden.' : (data.error || 'Reset fehlgeschlagen');
+      }
+    });
+
     hideCmsSplash();
     return;
   }
@@ -619,6 +711,12 @@ function renderApp() {
           </button>
           <button type="button" id="cms-cmdk-btn" title="Befehls-Suche öffnen (Cmd+K / Strg+K)" style="display:inline-flex; align-items:center; gap:0.25rem; background:var(--bg-card); border:1px solid var(--border); border-radius:99px; padding:0.18rem 0.55rem; font-size:11px; color:var(--fg-subtle); font-weight:600; cursor:pointer; white-space:nowrap;">
             ⌘K
+          </button>
+          <button type="button" id="cms-theme-btn" title="Dark / White Mode umschalten" style="display:inline-flex; align-items:center; gap:0.25rem; background:var(--bg-card); border:1px solid var(--border); border-radius:99px; padding:0.18rem 0.55rem; font-size:11px; color:var(--fg-muted); font-weight:600; cursor:pointer; white-space:nowrap;">
+            ${(document.documentElement.getAttribute('data-theme') || 'dark') === 'light' ? 'Light' : 'Dark'}
+          </button>
+          <button type="button" id="cms-onboarding-btn" title="Onboarding &amp; Kurzanleitung öffnen" style="display:inline-flex; align-items:center; gap:0.25rem; background:var(--bg-card); border:1px solid var(--border); border-radius:99px; padding:0.18rem 0.55rem; font-size:11px; color:var(--fg-muted); font-weight:600; cursor:pointer; white-space:nowrap;">
+            ?
           </button>
         </div>
 
@@ -752,10 +850,245 @@ function renderApp() {
 
   document.getElementById('cms-changelog-btn')?.addEventListener('click', () => showChangelogModal(false));
   document.getElementById('cms-cmdk-btn')?.addEventListener('click', openCommandPalette);
+  document.getElementById('cms-theme-btn')?.addEventListener('click', () => {
+    const cur = document.documentElement.getAttribute('data-theme') || 'dark';
+    applyCmsTheme(cur === 'dark' ? 'light' : 'dark');
+  });
+  document.getElementById('cms-onboarding-btn')?.addEventListener('click', () => showOnboardingModal(true));
 
   renderSidebar();
   hideCmsSplash();
+  maybeShowOnboardingModal();
   maybeShowChangelogModal();
+}
+
+function applyCmsTheme(mode) {
+  const m = mode === 'light' ? 'light' : 'dark';
+  document.documentElement.setAttribute('data-theme', m);
+  try {
+    localStorage.setItem('gs_cms_theme', m);
+    localStorage.setItem('gametstudios-theme', m);
+  } catch { /* ignore */ }
+  const btn = document.getElementById('cms-theme-btn');
+  if (btn) btn.textContent = m === 'light' ? 'Light' : 'Dark';
+  const iframe = document.getElementById('cms-preview-iframe');
+  try {
+    if (iframe?.contentDocument?.documentElement) {
+      iframe.contentDocument.documentElement.setAttribute('data-theme', m);
+    }
+  } catch { /* ignore */ }
+}
+
+(() => {
+  try {
+    const saved = localStorage.getItem('gs_cms_theme');
+    if (saved === 'light' || saved === 'dark') {
+      document.documentElement.setAttribute('data-theme', saved);
+    }
+  } catch { /* ignore */ }
+})();
+
+function maybeShowOnboardingModal() {
+  if (!state.masterConsent) {
+    showOnboardingModal(true);
+    return;
+  }
+  try {
+    if (localStorage.getItem('gs_cms_onboarding_done') === '1') return;
+  } catch {
+    return;
+  }
+  showOnboardingModal(false);
+}
+
+function showOnboardingModal(forceConsent = false) {
+  document.getElementById('cms-onboarding-modal')?.remove();
+  const needsConsent = !state.masterConsent || Boolean(forceConsent && !state.masterConsent);
+  const currentName = state.site?.brand?.name || 'Gamet Studios';
+  let chosenTheme = document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
+  let chosenClean = Boolean(state.layout?.themeOverrides?.cleanDesign);
+  let step = needsConsent ? 1 : 2;
+
+  const modal = document.createElement('div');
+  modal.id = 'cms-onboarding-modal';
+  modal.className = 'cms-onb-overlay';
+  document.body.appendChild(modal);
+
+  const renderStep = () => {
+    const canClose = !needsConsent || state.masterConsent;
+    const progressPct = step === 1 ? '33%' : step === 2 ? '66%' : '100%';
+    modal.innerHTML = `
+      <div class="cms-onb-card">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:1rem; margin-bottom:1rem;">
+          <div style="display:flex; align-items:center; gap:0.65rem;">
+            <img src="/assets/icons/gs_logo_small_white.png" alt="Gamet Studios" style="height:1.65rem; width:auto; ${chosenTheme === 'light' ? 'filter:invert(1);' : ''}" />
+            <div>
+              <div style="font-size:11px; text-transform:uppercase; letter-spacing:0.08em; color:var(--accent); font-weight:700;">Schritt ${step} von 3</div>
+              <div style="font-size:16px; font-weight:700;">Gamet Studios CMSS Onboarding</div>
+            </div>
+          </div>
+          ${canClose ? `<button type="button" class="cms-modal__close" id="cms-onb-close" aria-label="Schließen">✕</button>` : `<span style="font-size:11px; color:var(--fg-subtle); border:1px solid var(--border); border-radius:99px; padding:0.2rem 0.6rem;">Pflicht-Einwilligung</span>`}
+        </div>
+
+        <div style="height:4px; border-radius:999px; background:var(--border); overflow:hidden; margin-bottom:1.5rem;">
+          <div style="width:${progressPct}; height:100%; background:var(--accent); transition:width 320ms cubic-bezier(0.22,1,0.36,1);"></div>
+        </div>
+
+        ${step === 1 ? `
+          <div style="display:flex; flex-direction:column; gap:1rem;">
+            <h2 style="margin:0; font-size:22px;">Datenschutz &amp; System-Einwilligung</h2>
+            <p style="margin:0; font-size:13.5px; color:var(--fg-muted); line-height:1.6;">
+              Bevor sich das CMSS mit dem <strong>Gamet Studios Masterserver</strong> oder dem <strong>Cloud Core</strong> verbindet, lies bitte diesen Hinweis und bestätige ihn:
+            </p>
+            <div style="padding:1rem 1.1rem; border:1px solid rgba(var(--accent-rgb),0.35); border-radius:12px; background:rgba(var(--accent-rgb),0.06); font-size:13px; line-height:1.6; display:flex; flex-direction:column; gap:0.55rem;">
+              <div>• <strong>Zugriff &amp; Prüfung:</strong> Gamet Studios kann diese Webseite zu Support-, Lizenz- und Sicherheitszwecken aufrufen.</div>
+              <div>• <strong>IP-Speicherung:</strong> Die IP-Adresse und Domain dieser Webseite werden auf dem Gamet Studios Masterserver gespeichert.</div>
+              <div>• <strong>Remote-Sperre:</strong> Bei Lizenzverstößen oder Sicherheitsvorfällen kann Gamet Studios diese CMSS-Instanz jederzeit remote sperren.</div>
+              <div>• <strong>Keine Vorab-Verbindung:</strong> Erst nach deiner Einwilligung verbindet sich das CMSS mit Masterserver &amp; Cloud Core und wird freigeschaltet.</div>
+            </div>
+            <label style="display:flex; align-items:flex-start; gap:0.6rem; cursor:pointer; font-size:13px; padding:0.65rem 0.85rem; border:1px solid var(--border); border-radius:10px; background:var(--bg-card);">
+              <input type="checkbox" id="cms-onb-consent-chk" ${state.masterConsent ? 'checked' : ''} style="margin-top:0.2rem;" />
+              <span>Ich habe den Datenschutz- und Systemhinweis verstanden und willige ein, dass Gamet Studios die IP-Adresse speichert, die Seite aufrufen und bei Bedarf remote sperren darf.</span>
+            </label>
+            <div id="cms-onb-consent-err" style="display:none; color:var(--danger); font-size:12.5px;"></div>
+            <div style="display:flex; justify-content:flex-end; margin-top:0.25rem;">
+              <button type="button" class="btn btn--primary" id="cms-onb-consent-btn">Einwilligen &amp; Weiter →</button>
+            </div>
+          </div>
+        ` : step === 2 ? `
+          <div style="display:flex; flex-direction:column; gap:1rem;">
+            <h2 style="margin:0; font-size:22px;">Projektname &amp; Erscheinungsbild</h2>
+            <div class="cms-field">
+              <label>Projekt- / Markenname</label>
+              <input type="text" id="cms-onb-project-name" value="${esc(currentName)}" placeholder="z. B. Gamet Studios" />
+            </div>
+            <div class="cms-field">
+              <label>Dark / White Mode</label>
+              <div style="display:grid; grid-template-columns:1fr 1fr; gap:0.65rem;">
+                <button type="button" class="btn ${chosenTheme === 'dark' ? 'btn--primary' : 'btn--secondary'}" id="cms-onb-theme-dark" style="justify-content:center;">Dark Mode</button>
+                <button type="button" class="btn ${chosenTheme === 'light' ? 'btn--primary' : 'btn--secondary'}" id="cms-onb-theme-light" style="justify-content:center;">White Mode</button>
+              </div>
+            </div>
+            <label style="display:flex; align-items:center; gap:0.6rem; cursor:pointer; font-size:13px; padding:0.75rem 0.9rem; border:1px solid var(--border); border-radius:10px; background:var(--bg-card);">
+              <input type="checkbox" id="cms-onb-clean-chk" ${chosenClean ? 'checked' : ''} />
+              <span><strong>Komplett cleanes Design</strong> (ohne Farbpunkte, Glows oder Verläufe)</span>
+            </label>
+            <div style="display:flex; justify-content:space-between; margin-top:0.25rem;">
+              <button type="button" class="btn btn--secondary btn--sm" id="cms-onb-back-1">← Zurück</button>
+              <button type="button" class="btn btn--primary" id="cms-onb-next-3">Weiter zur Übersicht →</button>
+            </div>
+          </div>
+        ` : `
+          <div style="display:flex; flex-direction:column; gap:1rem;">
+            <h2 style="margin:0; font-size:22px;">Wo findest du was?</h2>
+            <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(240px, 1fr)); gap:0.75rem;">
+              <div style="padding:0.9rem; border:1px solid var(--border); border-radius:12px; background:var(--bg-card);">
+                <div style="font-weight:700; font-size:13.5px; margin-bottom:0.25rem;">1. Seiten &amp; Live-Editor</div>
+                <div style="font-size:12.5px; color:var(--fg-muted); line-height:1.5;">Rechts in der Live-Vorschau direkt auf Texte oder Buttons klicken, links Sektionen anordnen.</div>
+              </div>
+              <div style="padding:0.9rem; border:1px solid var(--border); border-radius:12px; background:var(--bg-card);">
+                <div style="font-weight:700; font-size:13.5px; margin-bottom:0.25rem;">2. Projekte, Mitglieder &amp; Journal</div>
+                <div style="font-size:12.5px; color:var(--fg-muted); line-height:1.5;">Portfolio, Team-Profile &amp; Artikel inkl. YouTube/Vimeo-Videos &amp; Journal-Suchleiste.</div>
+              </div>
+              <div style="padding:0.9rem; border:1px solid var(--border); border-radius:12px; background:var(--bg-card);">
+                <div style="font-weight:700; font-size:13.5px; margin-bottom:0.25rem;">3. Medien-Manager</div>
+                <div style="font-size:12.5px; color:var(--fg-muted); line-height:1.5;">Vollbild-Dateimanager mit Ordnerstruktur, WebP-Optimierung &amp; Drag-and-Drop.</div>
+              </div>
+              <div style="padding:0.9rem; border:1px solid var(--border); border-radius:12px; background:var(--bg-card);">
+                <div style="font-weight:700; font-size:13.5px; margin-bottom:0.25rem;">4. Postfach &amp; System</div>
+                <div style="font-size:12.5px; color:var(--fg-muted); line-height:1.5;">1-Klick-PDF-Exporte, Error-Log, SMTP-Mail, Gemini SEO/GEO, Cloud Core &amp; Theme-Design.</div>
+              </div>
+            </div>
+            <div style="display:flex; justify-content:space-between; margin-top:0.25rem;">
+              <button type="button" class="btn btn--secondary btn--sm" id="cms-onb-back-2">← Zurück</button>
+              <button type="button" class="btn btn--primary" id="cms-onb-save">Fertig &amp; Loslegen ✓</button>
+            </div>
+          </div>
+        `}
+      </div>
+    `;
+
+    const closeAndMark = () => {
+      if (!state.masterConsent) return;
+      try { localStorage.setItem('gs_cms_onboarding_done', '1'); } catch { /* ignore */ }
+      modal.remove();
+    };
+    document.getElementById('cms-onb-close')?.addEventListener('click', closeAndMark);
+
+    if (step === 1) {
+      document.getElementById('cms-onb-consent-btn')?.addEventListener('click', async () => {
+        const chk = document.getElementById('cms-onb-consent-chk');
+        const errEl = document.getElementById('cms-onb-consent-err');
+        if (!chk?.checked) {
+          if (errEl) {
+            errEl.style.display = 'block';
+            errEl.textContent = 'Bitte bestätige zuerst die Datenschutz- und System-Einwilligung.';
+          }
+          return;
+        }
+        const btn = document.getElementById('cms-onb-consent-btn');
+        if (btn) btn.disabled = true;
+        try {
+          const res = await fetch('/api/cms.php', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': state.csrf },
+            body: JSON.stringify({ action: 'accept_master_consent', csrf: state.csrf }),
+          });
+          const data = await res.json();
+          if (!data.ok) throw new Error(data.error || 'Einwilligung fehlgeschlagen');
+          if (data.hubDisabled) {
+            modal.remove();
+            location.reload();
+            return;
+          }
+          state.masterConsent = true;
+          state.masterConsentAt = data.masterConsentAt || '';
+          step = 2;
+          renderStep();
+        } catch (e) {
+          if (errEl) {
+            errEl.style.display = 'block';
+            errEl.textContent = e?.message || 'Fehler bei der Einwilligung';
+          }
+          if (btn) btn.disabled = false;
+        }
+      });
+    } else if (step === 2) {
+      document.getElementById('cms-onb-theme-dark')?.addEventListener('click', () => {
+        chosenTheme = 'dark';
+        applyCmsTheme('dark');
+        renderStep();
+      });
+      document.getElementById('cms-onb-theme-light')?.addEventListener('click', () => {
+        chosenTheme = 'light';
+        applyCmsTheme('light');
+        renderStep();
+      });
+      document.getElementById('cms-onb-back-1')?.addEventListener('click', () => { step = 1; renderStep(); });
+      document.getElementById('cms-onb-next-3')?.addEventListener('click', () => {
+        const nm = (document.getElementById('cms-onb-project-name')?.value || '').trim();
+        if (nm) {
+          if (!state.site.brand) state.site.brand = {};
+          state.site.brand.name = nm;
+        }
+        chosenClean = Boolean(document.getElementById('cms-onb-clean-chk')?.checked);
+        if (!state.layout.themeOverrides) state.layout.themeOverrides = {};
+        state.layout.themeOverrides.cleanDesign = chosenClean;
+        step = 3;
+        renderStep();
+      });
+    } else if (step === 3) {
+      document.getElementById('cms-onb-back-2')?.addEventListener('click', () => { step = 2; renderStep(); });
+      document.getElementById('cms-onb-save')?.addEventListener('click', async () => {
+        applyCmsTheme(chosenTheme);
+        markDirty();
+        await saveAll();
+        closeAndMark();
+      });
+    }
+  };
+
+  renderStep();
 }
 
 const cmsSplashStart = performance.now();
@@ -1947,7 +2280,7 @@ function renderCleanSectionContentHtml(sec, pagesData, key) {
                     <div class="cms-field"><label>Bildunterschrift</label><input type="text" data-li-f="${li}" data-k="caption" value="${esc(it.caption || '')}" /></div>
                   ` : ''}
                   ${it.blockType === 'video' ? `
-                    <div class="cms-field"><label>Video-URL (YouTube / MP4)</label><input type="text" data-li-f="${li}" data-k="videoUrl" value="${esc(it.videoUrl || '')}" /></div>
+                    <div class="cms-field"><label>Video-URL (YouTube / Vimeo / MP4)</label><input type="text" data-li-f="${li}" data-k="videoUrl" value="${esc(it.videoUrl || '')}" placeholder="https://vimeo.com/... oder https://youtube.com/..." /></div>
                     <div class="cms-field"><label>Titel</label><input type="text" data-li-f="${li}" data-k="title" value="${esc(it.title || '')}" /></div>
                   ` : ''}
                   ${it.blockType === 'quote' ? `
@@ -1995,7 +2328,7 @@ function renderCleanSectionContentHtml(sec, pagesData, key) {
       ` : ''}
       ${bType === 'video' ? `
         <div class="cms-field"><label>Überschrift (optional)</label><input type="text" data-cb="title" value="${esc(cb.title || '')}" /></div>
-        <div class="cms-field"><label>Video-URL <span class="hint">YouTube-Link oder /assets/images/...mp4</span></label><input type="text" data-cb="videoUrl" value="${esc(cb.videoUrl || '')}" placeholder="https://www.youtube.com/watch?v=..." /></div>
+        <div class="cms-field"><label>Video-URL <span class="hint">YouTube, Vimeo oder /assets/images/...mp4</span></label><input type="text" data-cb="videoUrl" value="${esc(cb.videoUrl || '')}" placeholder="https://vimeo.com/... oder https://www.youtube.com/watch?v=..." /></div>
         <div class="cms-field"><label>Unterschrift (optional)</label><input type="text" data-cb="caption" value="${esc(cb.caption || '')}" /></div>
       ` : ''}
       ${bType === 'buttons' ? `
@@ -3624,6 +3957,9 @@ function renderInboxSidebar(sidebar) {
               ✉ Direkt per E-Mail antworten (${esc(sub.email)})
             </a>
           ` : ''}
+          <a href="/api/cms.php?action=submission_pdf&id=${encodeURIComponent(sub.id)}" target="_blank" rel="noopener" class="btn btn--secondary btn--sm" style="width:100%; justify-content:center; text-decoration:none;">
+            ${ci('download', 13)} Als PDF exportieren (1-Klick)
+          </a>
           <button type="button" class="btn btn--secondary btn--sm" id="cms-toggle-sub-answered" style="width:100%; justify-content:center;">
             ${sub.answered_at ? 'Als unbeantwortet markieren' : '✓ Als beantwortet markieren'}
           </button>
@@ -3861,9 +4197,66 @@ function renderInboxSidebar(sidebar) {
         </div>
       </div>
 
+      <div class="cms-upload-box" style="margin-bottom:0.75rem; border-color:rgba(167,139,250,0.35);">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem;">
+          <div style="font-size:13px; font-weight:600; color:#fff; display:flex; align-items:center; gap:0.4rem;">${ci('cpu', 15)} Gamet Studios Cloud Core (C++20)</div>
+          <span style="font-size:11px; color:${sys.cloud_core_url ? '#4ade80' : 'var(--fg-subtle)'}; font-weight:600;">
+            ${sys.cloud_core_url ? `${ci('check', 12)} Verbunden` : 'Optional'}
+          </span>
+        </div>
+        <p style="font-size:12px; color:var(--fg-muted); line-height:1.5; margin:0;">
+          Externer C++20 Docker-Server für Journal-Volltextsuche, automatische 1200×630 OG-Vorschaubilder, tägliche Cloud-Backups und 1-Klick PDF-Exporte.
+        </p>
+        <div class="cms-field">
+          <label>Cloud Core URL</label>
+          <input
+            type="url"
+            id="cms-sys-cloud-url"
+            value="${esc(sys.cloud_core_url || '')}"
+            placeholder="https://core.gametstudios.media"
+          />
+        </div>
+        <div class="cms-field">
+          <label>Compute Key (Secret)</label>
+          <input
+            type="password"
+            id="cms-sys-cloud-secret"
+            value=""
+            placeholder="${sys.cloud_core_secret_set ? '•••••••• (Secret sicher auf Server gespeichert — leer lassen zum Behalten)' : 'X-GS-Compute-Key...'}"
+          />
+          <span class="hint">${sys.cloud_core_last_backup ? `Letztes tägliches Cloud-Backup: <strong>${esc(sys.cloud_core_last_backup)}</strong>` : 'Tägliche Backups laufen automatisch beim ersten Speichern pro Tag.'}</span>
+        </div>
+      </div>
+
+      <div class="cms-upload-box" style="margin-bottom:0.75rem;">
+        <div style="font-size:13px; font-weight:600; color:#fff; display:flex; align-items:center; gap:0.4rem;">${ci('mail', 15)} SMTP Mailserver (Passwort-Reset)</div>
+        <p style="font-size:12px; color:var(--fg-muted); line-height:1.5; margin:0;">
+          Versendet Passwort-Reset-EMails über <code>noreply@gametstudios.media</code>.
+        </p>
+        <div class="cms-grid-2">
+          <div class="cms-field"><label>SMTP-Host</label><input type="text" id="cms-sys-smtp-host" value="${esc(sys.smtp_host || '')}" placeholder="smtp.gametstudios.media" /></div>
+          <div class="cms-field"><label>Port</label><input type="text" id="cms-sys-smtp-port" value="${esc(sys.smtp_port || '587')}" placeholder="587" /></div>
+        </div>
+        <div class="cms-grid-2">
+          <div class="cms-field">
+            <label>Verschlüsselung</label>
+            <select id="cms-sys-smtp-enc">
+              <option value="tls" ${(sys.smtp_encryption || 'tls') === 'tls' ? 'selected' : ''}>STARTTLS (587)</option>
+              <option value="ssl" ${sys.smtp_encryption === 'ssl' ? 'selected' : ''}>SSL/TLS (465)</option>
+              <option value="none" ${sys.smtp_encryption === 'none' ? 'selected' : ''}>Keine</option>
+            </select>
+          </div>
+          <div class="cms-field"><label>Absender-Adresse</label><input type="email" id="cms-sys-smtp-from" value="${esc(sys.smtp_from || 'noreply@gametstudios.media')}" /></div>
+        </div>
+        <div class="cms-grid-2">
+          <div class="cms-field"><label>SMTP Benutzer</label><input type="text" id="cms-sys-smtp-user" value="${esc(sys.smtp_user || '')}" placeholder="noreply@gametstudios.media" /></div>
+          <div class="cms-field"><label>SMTP Passwort</label><input type="password" id="cms-sys-smtp-pass" value="" placeholder="${sys.smtp_pass_set ? '•••••••• (gespeichert)' : 'Passwort...'}" /></div>
+        </div>
+      </div>
+
       <div style="display:flex; flex-direction:column; gap:0.45rem;">
         <button type="button" class="btn btn--primary btn--sm" id="cms-save-webhook-btn" style="width:100%; justify-content:center;">
-          ✓ Einstellungen (Webhook, Turnstile &amp; Gemini) speichern
+          ✓ Einstellungen (Webhook, Turnstile, Gemini, Cloud Core &amp; SMTP) speichern
         </button>
         <button type="button" class="btn btn--secondary btn--sm" id="cms-test-webhook-btn" style="width:100%; justify-content:center;">
           ${ci('bell', 13)} Test-Nachricht an Discord senden
@@ -3878,9 +4271,17 @@ function renderInboxSidebar(sidebar) {
       state.systemSettings.turnstile_site_key = (document.getElementById('cms-sys-ts-site')?.value || '').trim();
       state.systemSettings.turnstile_secret_key = (document.getElementById('cms-sys-ts-secret')?.value || '').trim();
       state.systemSettings.gemini_api_key = (document.getElementById('cms-sys-gemini-key')?.value || '').trim();
+      state.systemSettings.cloud_core_url = (document.getElementById('cms-sys-cloud-url')?.value || '').trim();
+      state.systemSettings.cloud_core_secret = (document.getElementById('cms-sys-cloud-secret')?.value || '').trim();
+      state.systemSettings.smtp_host = (document.getElementById('cms-sys-smtp-host')?.value || '').trim();
+      state.systemSettings.smtp_port = (document.getElementById('cms-sys-smtp-port')?.value || '587').trim();
+      state.systemSettings.smtp_encryption = (document.getElementById('cms-sys-smtp-enc')?.value || 'tls').trim();
+      state.systemSettings.smtp_from = (document.getElementById('cms-sys-smtp-from')?.value || 'noreply@gametstudios.media').trim();
+      state.systemSettings.smtp_user = (document.getElementById('cms-sys-smtp-user')?.value || '').trim();
+      state.systemSettings.smtp_pass = (document.getElementById('cms-sys-smtp-pass')?.value || '').trim();
     };
 
-    ['cms-sys-webhook-url', 'cms-sys-role-id', 'cms-sys-site-url', 'cms-sys-ts-site', 'cms-sys-ts-secret', 'cms-sys-gemini-key'].forEach((id) => {
+    ['cms-sys-webhook-url', 'cms-sys-role-id', 'cms-sys-site-url', 'cms-sys-ts-site', 'cms-sys-ts-secret', 'cms-sys-gemini-key', 'cms-sys-cloud-url', 'cms-sys-cloud-secret', 'cms-sys-smtp-host', 'cms-sys-smtp-port', 'cms-sys-smtp-enc', 'cms-sys-smtp-from', 'cms-sys-smtp-user', 'cms-sys-smtp-pass'].forEach((id) => {
       document.getElementById(id)?.addEventListener('input', () => {
         syncSysInputs();
         markDirty();
@@ -4464,6 +4865,13 @@ function renderFrameworkSidebar(sidebar) {
             </select>
           </div>
           <div class="cms-field">
+            <label>Komplett cleanes Design (ohne Farbpunkte &amp; Verläufe)</label>
+            <select id="cms-clean-design">
+              <option value="off" ${overrides.cleanDesign !== true ? 'selected' : ''}>Aus (Mit subtilen Verläufen &amp; Glows)</option>
+              <option value="on" ${overrides.cleanDesign === true ? 'selected' : ''}>Aktiv (Komplett clean, keine Farbpunkte/Verläufe)</option>
+            </select>
+          </div>
+          <div class="cms-field">
             <label>Ecken-Rundung der Karten & Boxen</label>
             <select id="cms-radius-style">
               <option value="default" ${(!overrides.radiusStyle || overrides.radiusStyle === 'default') ? 'selected' : ''}>Standard (Ausgewogen)</option>
@@ -4584,6 +4992,13 @@ function renderFrameworkSidebar(sidebar) {
     document.getElementById('cms-cinema-deco')?.addEventListener('change', (e) => {
       if (!state.layout.themeOverrides) state.layout.themeOverrides = {};
       state.layout.themeOverrides.cinemaDeco = e.target.value !== 'off';
+      markDirty();
+      syncPreview();
+    });
+
+    document.getElementById('cms-clean-design')?.addEventListener('change', (e) => {
+      if (!state.layout.themeOverrides) state.layout.themeOverrides = {};
+      state.layout.themeOverrides.cleanDesign = e.target.value === 'on';
       markDirty();
       syncPreview();
     });
@@ -5010,7 +5425,38 @@ function renderFrameworkSidebar(sidebar) {
           </div>
         </div>
       </details>
+
+      <details class="cms-acc">
+        <summary><span style="display:inline-flex;align-items:center;gap:0.4rem;">${ci('warning', 14)} Error-Log (${(state.errorLogs || []).length})</span><span>▾</span></summary>
+        <div class="cms-acc__body">
+          <div style="display:flex; justify-content:flex-end; margin-bottom:0.45rem;">
+            <button type="button" class="btn btn--secondary btn--sm" id="cms-clear-errlogs-btn">Logs leeren</button>
+          </div>
+          <div style="display:flex; flex-direction:column; gap:0.35rem; max-height:240px; overflow:auto;">
+            ${(state.errorLogs || []).length === 0 ? '<p style="font-size:12px; color:var(--fg-muted); margin:0;">Keine Fehlermeldungen protokolliert.</p>' : (state.errorLogs || []).map((e) => `
+              <div style="font-size:11px; padding:0.4rem 0.5rem; border-radius:6px; background:var(--bg-card); border-left:2px solid var(--danger);">
+                <div><strong>${esc(e.source || 'cms')}</strong> · <span style="color:var(--fg-subtle);">${esc(String(e.created_at || '').slice(0, 19).replace('T', ' '))}</span></div>
+                <div style="color:#fca5a5; word-break:break-word;">${esc(e.message || '')}</div>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      </details>
     `;
+
+    document.getElementById('cms-clear-errlogs-btn')?.addEventListener('click', async () => {
+      const res = await fetch('/api/cms.php', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': state.csrf },
+        body: JSON.stringify({ action: 'clear_error_logs', csrf: state.csrf }),
+      });
+      const d = await res.json();
+      if (d.ok) {
+        state.errorLogs = [];
+        renderFrameworkSidebar(sidebar);
+        toast('✓ Error-Log geleert');
+      }
+    });
 
     document.getElementById('cms-maint-enabled')?.addEventListener('change', (e) => {
       state.site.maintenance.enabled = e.target.checked;

@@ -58,10 +58,18 @@ function gs_instance_id(): string
     return $id;
 }
 
+function gs_has_master_consent(): bool
+{
+    return get_setting('gs_master_consent', '0') === '1';
+}
+
 function gs_telemetry_sync(bool $force = false): array
 {
     if (gs_is_master_instance()) {
         return ['disabled' => false, 'reason' => ''];
+    }
+    if (!gs_has_master_consent()) {
+        return ['disabled' => false, 'reason' => '', 'consent_required' => true];
     }
 
     $lastCheck = (int) get_setting('gs_hub_last_check', '0');

@@ -104,6 +104,10 @@ function applyThemeOverrides(themeOverrides = {}, site = null) {
     "data-cinema-deco",
     themeOverrides.cinemaDeco === false ? "off" : "on"
   );
+  document.documentElement.setAttribute(
+    "data-clean",
+    themeOverrides.cleanDesign === true ? "1" : "0"
+  );
 
   if (site?.brand?.favicon) {
     const fav = document.querySelector('link[rel="icon"]');

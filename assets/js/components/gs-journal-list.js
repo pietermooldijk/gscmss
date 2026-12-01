@@ -35,15 +35,30 @@ class GsJournalList extends HTMLElement {
           </div>`
         : "";
 
-    let bodyHtml;
-    if (items.length === 0) {
-      const msg =
-        lang === "de"
-          ? "Noch keine Einträge im Journal."
-          : "No journal entries yet.";
-      bodyHtml = `<p class="gs-journal__empty" data-reveal>${msg}</p>`;
-    } else {
-      bodyHtml = `<div class="gs-journal__list">${items
+    const showSearch = !limit && posts.length > 0;
+    const searchPlaceholder = lang === "de" ? "Journal durchsuchen..." : "Search journal...";
+    const searchHtml = showSearch
+      ? `<div class="gs-journal__search" style="margin-bottom:2rem; display:flex; align-items:center; gap:0.75rem; flex-wrap:wrap;">
+           <input
+             type="search"
+             class="gs-journal__search-input"
+             placeholder="${searchPlaceholder}"
+             aria-label="${searchPlaceholder}"
+             style="flex:1; min-width:220px; max-width:440px; padding:0.75rem 1.1rem; border-radius:999px; border:1px solid rgba(255,255,255,0.14); background:rgba(255,255,255,0.04); color:#fff; font:inherit; font-size:0.95rem; outline:none;"
+           />
+           <span class="gs-journal__search-meta" style="font-size:0.85rem; color:rgba(255,255,255,0.55);"></span>
+         </div>`
+      : "";
+
+    const renderListHtml = (list) => {
+      if (!list.length) {
+        const msg =
+          lang === "de"
+            ? "Keine passenden Einträge gefunden."
+            : "No matching journal entries found.";
+        return `<p class="gs-journal__empty">${msg}</p>`;
+      }
+      return `<div class="gs-journal__list">${list
         .map((p) => {
           const href = `/${lang}/${dir}/${p.slug}`;
           const media = p.cover
@@ -63,16 +78,70 @@ class GsJournalList extends HTMLElement {
             </a>`;
         })
         .join("")}</div>`;
-    }
+    };
+
+    const bodyHtml = items.length === 0
+      ? `<p class="gs-journal__empty" data-reveal>${lang === "de" ? "Noch keine Einträge im Journal." : "No journal entries yet."}</p>`
+      : renderListHtml(items);
 
     this.innerHTML = `
       <section class="gs-journal">
         <div class="container">
           ${headHtml}
-          ${bodyHtml}
+          ${searchHtml}
+          <div class="gs-journal__results">${bodyHtml}</div>
         </div>
       </section>
     `;
+
+    const inputEl = this.querySelector(".gs-journal__search-input");
+    const resultsEl = this.querySelector(".gs-journal__results");
+    const metaEl = this.querySelector(".gs-journal__search-meta");
+    if (inputEl && resultsEl) {
+      let timer = null;
+      inputEl.addEventListener("input", () => {
+        clearTimeout(timer);
+        const q = inputEl.value.trim();
+        if (!q) {
+          resultsEl.innerHTML = renderListHtml(items);
+          if (metaEl) metaEl.textContent = "";
+          animateReveal(resultsEl);
+          animateParallax(resultsEl);
+          return;
+        }
+        timer = setTimeout(async () => {
+          let filtered = [];
+          try {
+            const res = await fetch(`/api/cms.php?action=journal_search&q=${encodeURIComponent(q)}`);
+            const data = await res.json();
+            if (data?.ok && Array.isArray(data.hits)) {
+              const slugMap = new Map(posts.map((p) => [p.slug, p]));
+              const seen = new Set();
+              for (const h of data.hits) {
+                const s = String(h.slug || h.id || "").replace(/^journal:/, "");
+                if (slugMap.has(s) && !seen.has(s)) {
+                  seen.add(s);
+                  filtered.push(slugMap.get(s));
+                }
+              }
+            }
+          } catch {
+            const needle = q.toLowerCase();
+            filtered = posts.filter((p) =>
+              `${p.title || ""} ${p.excerpt || ""} ${p.category || ""} ${p.body || ""}`.toLowerCase().includes(needle)
+            );
+          }
+          resultsEl.innerHTML = renderListHtml(filtered);
+          if (metaEl) {
+            metaEl.textContent = lang === "de"
+              ? `${filtered.length} Treffer`
+              : `${filtered.length} results`;
+          }
+          animateReveal(resultsEl);
+          animateParallax(resultsEl);
+        }, 220);
+      });
+    }
 
     queueMicrotask(() => {
       animateReveal(this);

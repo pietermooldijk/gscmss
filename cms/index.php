@@ -13,6 +13,9 @@ require_once __DIR__ . '/../includes/telemetry.php';
 require_once __DIR__ . '/../includes/integrity.php';
 
 get_db();
+header('X-Frame-Options: SAMEORIGIN');
+header('X-Content-Type-Options: nosniff');
+header('Referrer-Policy: strict-origin-when-cross-origin');
 $tamperCheck = gs_verify_integrity();
 if ($tamperCheck['tampered']) {
     http_response_code(403);

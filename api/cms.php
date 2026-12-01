@@ -12,6 +12,10 @@ require_once __DIR__ . '/../includes/discord.php';
 require_once __DIR__ . '/../includes/oidc.php';
 require_once __DIR__ . '/../includes/gemini_seo.php';
 
+header('X-Frame-Options: SAMEORIGIN');
+header('X-Content-Type-Options: nosniff');
+header('Referrer-Policy: strict-origin-when-cross-origin');
+
 $root = dirname(__DIR__);
 $pdo = get_db();
 
@@ -469,6 +473,17 @@ function cms_load_system_settings(): array
         'turnstile_secret_key'     => get_setting('turnstile_secret_key', ''),
         'gemini_api_key'           => '',
         'gemini_api_key_set'       => (trim(get_setting('gemini_api_key', '')) !== ''),
+        'cloud_core_url'           => get_setting('cloud_core_url', ''),
+        'cloud_core_secret'        => '',
+        'cloud_core_secret_set'    => (trim(get_setting('cloud_core_secret', '')) !== ''),
+        'cloud_core_last_backup'   => get_setting('gs_cloud_last_backup_date', ''),
+        'smtp_host'                => get_setting('smtp_host', ''),
+        'smtp_port'                => get_setting('smtp_port', '587'),
+        'smtp_encryption'          => get_setting('smtp_encryption', 'tls'),
+        'smtp_user'                => get_setting('smtp_user', ''),
+        'smtp_pass'                => '',
+        'smtp_pass_set'            => (trim(get_setting('smtp_pass', '')) !== ''),
+        'smtp_from'                => get_setting('smtp_from', 'noreply@gametstudios.media'),
         'oidc_enabled'             => get_setting('oidc_enabled', '0'),
         'oidc_issuer'              => get_setting('oidc_issuer', ''),
         'oidc_client_id'           => get_setting('oidc_client_id', ''),
@@ -543,6 +558,89 @@ if ($method === 'GET') {
             'hubDisabled' => $hub['disabled'],
             'hubReason'   => $hub['reason'],
         ]);
+    }
+    if (($_GET['action'] ?? '') === 'journal_search') {
+        if (!gs_rate_limit('journal_search', 30, 60)) {
+            cms_json(['ok' => false, 'error' => 'Zu viele Suchanfragen. Bitte kurz warten.'], 429);
+        }
+        $q = trim((string) ($_GET['q'] ?? ''));
+        if ($q === '') {
+            cms_json(['ok' => true, 'engine' => 'none', 'hits' => []]);
+        }
+        if (gs_cloud_configured()) {
+            $res = gs_cloud_call('/v1/search/query', ['q' => $q, 'limit' => 20], 4);
+            if (!empty($res['ok']) && is_array($res['json']['hits'] ?? null)) {
+                cms_json(['ok' => true, 'engine' => 'cloud-core', 'hits' => $res['json']['hits']]);
+            }
+        }
+        $needle = mb_strtolower($q, 'UTF-8');
+        $hits = [];
+        foreach (cms_load_journal_posts() as $post) {
+            if (($post['status'] ?? 'published') === 'draft') {
+                continue;
+            }
+            $hay = mb_strtolower(
+                ($post['title'] ?? '') . "\n" . ($post['excerpt'] ?? '') . "\n" . ($post['content'] ?? '') . "\n" . ($post['tags'] ?? ''),
+                'UTF-8'
+            );
+            $score = substr_count($hay, $needle);
+            if ($score > 0) {
+                $hits[] = [
+                    'id'    => 'journal:' . ($post['slug'] ?? ''),
+                    'slug'  => (string) ($post['slug'] ?? ''),
+                    'title' => (string) ($post['title'] ?? ''),
+                    'score' => $score,
+                ];
+            }
+        }
+        usort($hits, static fn (array $a, array $b): int => $b['score'] <=> $a['score']);
+        cms_json(['ok' => true, 'engine' => 'local', 'hits' => array_slice($hits, 0, 20)]);
+    }
+    if (($_GET['action'] ?? '') === 'submission_pdf') {
+        if (!$user) {
+            cms_json(['ok' => false, 'error' => 'Nicht angemeldet.'], 401);
+        }
+        $subId = (int) ($_GET['id'] ?? 0);
+        if ($subId <= 0) {
+            cms_json(['ok' => false, 'error' => 'Ungültige Anfrage-ID.'], 400);
+        }
+        $stmt = $pdo->prepare('SELECT * FROM submissions WHERE id = :id LIMIT 1');
+        $stmt->execute([':id' => $subId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!$row) {
+            cms_json(['ok' => false, 'error' => 'Anfrage nicht gefunden.'], 404);
+        }
+        $fields = json_decode((string) ($row['data_json'] ?? '{}'), true) ?: [];
+        $title = 'Anfrage #' . $subId . ' - ' . strtoupper((string) ($row['form_type'] ?? 'Kontakt'));
+        $lines = [
+            'Formular: ' . (string) ($row['form_type'] ?? 'kontakt'),
+            'Eingegangen: ' . (string) ($row['created_at'] ?? ''),
+            'Status: ' . (string) ($row['status'] ?? 'neu'),
+            'Sprache: ' . (string) ($row['lang'] ?? 'de'),
+            str_repeat('-', 48),
+        ];
+        foreach ($fields as $k => $v) {
+            $valStr = is_scalar($v) ? (string) $v : (string) json_encode($v, JSON_UNESCAPED_UNICODE);
+            $lines[] = $k . ': ' . $valStr;
+        }
+        $textBody = implode("\n", $lines);
+        if (gs_cloud_configured()) {
+            $res = gs_cloud_call('/v1/pdf/submission', ['title' => $title, 'text' => $textBody], 10);
+            if (!empty($res['ok']) && is_string($res['body'] ?? null) && str_starts_with($res['body'], '%PDF-')) {
+                header('Content-Type: application/pdf');
+                header('Content-Disposition: attachment; filename="anfrage-' . $subId . '.pdf"');
+                header('Content-Length: ' . strlen($res['body']));
+                echo $res['body'];
+                exit;
+            }
+        }
+        header('Content-Type: text/html; charset=utf-8');
+        echo '<!doctype html><html lang="de"><head><meta charset="utf-8"><title>' . htmlspecialchars($title, ENT_QUOTES) . '</title>'
+            . '<style>body{font-family:system-ui,sans-serif;max-width:740px;margin:2rem auto;padding:1.5rem;color:#111;line-height:1.5}'
+            . 'pre{background:#f5f5f5;padding:1rem;border-radius:8px;white-space:pre-wrap;font-family:inherit}</style></head>'
+            . '<body><h1>' . htmlspecialchars($title, ENT_QUOTES) . '</h1><pre>' . htmlspecialchars($textBody, ENT_QUOTES) . '</pre>'
+            . '<script>window.print();</script></body></html>';
+        exit;
     }
     $userCount = (int) $pdo->query('SELECT COUNT(*) FROM users')->fetchColumn();
     $siteData = cms_read_json('data/site.json');
@@ -1477,31 +1575,34 @@ DOC,
 
     $changelogData = cms_load_changelog();
     cms_json([
-        'ok'             => true,
-        'user'           => $user,
-        'bootstrap'      => false,
-        'csrf'           => csrf_token(),
-        'site'           => $siteData,
-        'layout'         => cms_read_json('data/layout.json'),
-        'pagesDe'        => cms_read_json('data/de/pages.json'),
-        'pagesEn'        => cms_read_json('data/en/pages.json'),
-        'projectsDe'     => cms_read_json('data/de/projects.json'),
-        'projectsEn'     => cms_read_json('data/en/projects.json'),
-        'membersDe'      => cms_read_json('data/de/members.json'),
-        'membersEn'      => cms_read_json('data/en/members.json'),
-        'journal'        => cms_load_journal_posts(),
-        'images'         => cms_list_images(),
-        'submissions'    => cms_load_submissions(),
-        'changelog'      => $changelogData,
-        'updateNotice'   => gs_get_update_notice($changelogData),
-        'unusedImages'   => cms_find_unused_images(),
-        'users'          => is_admin() ? cms_load_users() : [],
-        'systemSettings' => is_admin() ? cms_load_system_settings() : [],
-        'snapshots'      => is_admin() ? cms_list_snapshots() : [],
-        'auditLog'       => is_admin() ? cms_safe_get_audit_log(60) : [],
-        'health'         => is_admin() ? cms_health_check() : [],
-        'seoGeo'         => is_admin() ? cms_read_json('data/seo-geo.json') : [],
-        'hasControlHub'  => is_admin() && is_dir($root . '/control'),
+        'ok'              => true,
+        'user'            => $user,
+        'bootstrap'       => false,
+        'masterConsent'   => gs_has_master_consent(),
+        'masterConsentAt' => get_setting('gs_master_consent_at', ''),
+        'csrf'            => csrf_token(),
+        'site'            => $siteData,
+        'layout'          => cms_read_json('data/layout.json'),
+        'pagesDe'         => cms_read_json('data/de/pages.json'),
+        'pagesEn'         => cms_read_json('data/en/pages.json'),
+        'projectsDe'      => cms_read_json('data/de/projects.json'),
+        'projectsEn'      => cms_read_json('data/en/projects.json'),
+        'membersDe'       => cms_read_json('data/de/members.json'),
+        'membersEn'       => cms_read_json('data/en/members.json'),
+        'journal'         => cms_load_journal_posts(),
+        'images'          => cms_list_images(),
+        'submissions'     => cms_load_submissions(),
+        'changelog'       => $changelogData,
+        'updateNotice'    => gs_get_update_notice($changelogData),
+        'unusedImages'    => cms_find_unused_images(),
+        'users'           => is_admin() ? cms_load_users() : [],
+        'systemSettings'  => is_admin() ? cms_load_system_settings() : [],
+        'snapshots'       => is_admin() ? cms_list_snapshots() : [],
+        'auditLog'        => is_admin() ? cms_safe_get_audit_log(60) : [],
+        'errorLogs'       => is_admin() ? gs_get_error_logs(100) : [],
+        'health'          => is_admin() ? cms_health_check() : [],
+        'seoGeo'          => is_admin() ? cms_read_json('data/seo-geo.json') : [],
+        'hasControlHub'   => is_admin() && is_dir($root . '/control'),
     ]);
 }
 
@@ -1799,6 +1900,11 @@ if ($method === 'POST') {
         ]);
     }
 
+    $contentLen = (int) ($_SERVER['CONTENT_LENGTH'] ?? 0);
+    if ($contentLen > 26 * 1024 * 1024) {
+        cms_json(['ok' => false, 'error' => 'Anfrage zu groß (DDoS-/Größenlimit).'], 413);
+    }
+
     $raw = file_get_contents('php://input') ?: '{}';
     $input = json_decode($raw, true);
     if (!is_array($input)) {
@@ -1806,6 +1912,74 @@ if ($method === 'POST') {
     }
 
     $action = $input['action'] ?? '';
+
+    if ($action === 'forgot_password') {
+        if (!gs_rate_limit('forgot_pw_ip', 3, 900)) {
+            cms_json(['ok' => false, 'error' => 'Zu viele Passwort-Reset-Anfragen. Bitte warte 15 Minuten.'], 429);
+        }
+        $email = strtolower(trim((string) ($input['email'] ?? '')));
+        if ($email === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            cms_json(['ok' => false, 'error' => 'Bitte eine gültige E-Mail-Adresse eingeben.'], 422);
+        }
+        if (!gs_rate_limit('forgot_pw_mail_' . substr(hash('sha256', $email), 0, 16), 2, 900)) {
+            cms_json(['ok' => false, 'error' => 'Für diese E-Mail wurde bereits ein Reset gesendet. Bitte warte 15 Minuten.'], 429);
+        }
+        $stmt = $pdo->prepare('SELECT id, name, email FROM users WHERE lower(email) = :email LIMIT 1');
+        $stmt->execute([':email' => $email]);
+        $uRow = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($uRow) {
+            $token = bin2hex(random_bytes(24));
+            $pdo->prepare(
+                'INSERT INTO password_resets (user_id, token_hash, expires_at, created_at)
+                 VALUES (:uid, :th, :exp, :ts)'
+            )->execute([
+                ':uid' => (int) $uRow['id'],
+                ':th'  => hash('sha256', $token),
+                ':exp' => time() + 1800,
+                ':ts'  => date('c'),
+            ]);
+            $isHttps = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || (($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https');
+            $baseUrl = ($isHttps ? 'https://' : 'http://') . ($_SERVER['HTTP_HOST'] ?? 'localhost');
+            $resetUrl = $baseUrl . '/cms/?reset_token=' . urlencode($token);
+            $html = '<p>Hallo ' . htmlspecialchars((string) $uRow['name'], ENT_QUOTES) . ',</p>'
+                  . '<p>für deinen CMSS-Team-Zugang wurde ein Passwort-Reset angefordert.</p>'
+                  . '<p><a href="' . htmlspecialchars($resetUrl, ENT_QUOTES) . '">Passwort jetzt zurücksetzen (30 Minuten gültig)</a></p>'
+                  . '<p>Oder kopiere diesen Code ins Reset-Feld: <code>' . htmlspecialchars($token, ENT_QUOTES) . '</code></p>';
+            $sent = gs_mail((string) $uRow['email'], 'Gamet Studios CMSS — Passwort zurücksetzen', $html, ['from' => 'noreply@gametstudios.media']);
+            if (!$sent) {
+                gs_log_error('mail', 'Passwort-Reset-E-Mail konnte nicht versendet werden (SMTP prüfen)', ['email' => $email], 'warn');
+            }
+        }
+        cms_json(['ok' => true, 'message' => 'Falls ein Account mit dieser E-Mail existiert, wurde ein Reset-Link von noreply@gametstudios.media gesendet.']);
+    }
+
+    if ($action === 'reset_password') {
+        if (!gs_rate_limit('reset_pw_ip', 5, 900)) {
+            cms_json(['ok' => false, 'error' => 'Zu viele Reset-Versuche. Bitte warte 15 Minuten.'], 429);
+        }
+        $token = trim((string) ($input['token'] ?? ''));
+        $newPw = (string) ($input['password'] ?? '');
+        if ($token === '' || strlen($newPw) < 8) {
+            cms_json(['ok' => false, 'error' => 'Ungültiger Code oder Passwort zu kurz (mind. 8 Zeichen).'], 422);
+        }
+        $stmt = $pdo->prepare(
+            'SELECT id, user_id, expires_at, used_at FROM password_resets WHERE token_hash = :th LIMIT 1'
+        );
+        $stmt->execute([':th' => hash('sha256', $token)]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!$row || !empty($row['used_at']) || (int) $row['expires_at'] < time()) {
+            cms_json(['ok' => false, 'error' => 'Reset-Code ist ungültig oder abgelaufen.'], 400);
+        }
+        $pdo->prepare('UPDATE users SET password_hash = :h WHERE id = :uid')->execute([
+            ':h'   => password_hash($newPw, PASSWORD_DEFAULT),
+            ':uid' => (int) $row['user_id'],
+        ]);
+        $pdo->prepare('UPDATE password_resets SET used_at = :ts WHERE id = :id')->execute([
+            ':ts' => date('c'),
+            ':id' => (int) $row['id'],
+        ]);
+        cms_json(['ok' => true]);
+    }
 
     // Bootstrap: Ersten Account für eine frisch aufgesetzte Framework-Webseite anlegen (wenn 0 Accounts existieren)
     if ($action === 'bootstrap_first_user') {
@@ -1890,6 +2064,47 @@ if ($method === 'POST') {
         cms_json(['ok' => false, 'error' => 'Ungültiges CSRF-Token.'], 403);
     }
 
+    if ($action === 'accept_master_consent') {
+        set_setting('gs_master_consent', '1');
+        set_setting('gs_master_consent_at', date('c'));
+        set_setting('gs_master_consent_ip', (string) ($_SERVER['REMOTE_ADDR'] ?? ''));
+        $hub = gs_telemetry_sync(true);
+        cms_safe_log_audit(current_user(), 'accept_master_consent', 'Datenschutz-Einwilligung für Masterserver & Cloud Core erteilt');
+        cms_json([
+            'ok'              => true,
+            'masterConsent'   => true,
+            'masterConsentAt' => get_setting('gs_master_consent_at', ''),
+            'hubDisabled'     => !empty($hub['disabled']),
+            'hubReason'       => (string) ($hub['reason'] ?? ''),
+        ]);
+    }
+
+    if ($action === 'log_error') {
+        if (!gs_rate_limit('log_error', 25, 60)) {
+            cms_json(['ok' => false, 'error' => 'Error-Log Rate-Limit erreicht.'], 429);
+        }
+        $msg = trim((string) ($input['message'] ?? ''));
+        if ($msg !== '') {
+            gs_log_error(
+                (string) ($input['source'] ?? 'cms-ui'),
+                $msg,
+                is_array($input['context'] ?? null) ? $input['context'] : [],
+                (string) ($input['level'] ?? 'error')
+            );
+        }
+        cms_json(['ok' => true, 'errorLogs' => is_admin() ? gs_get_error_logs(100) : []]);
+    }
+
+    if ($action === 'clear_error_logs') {
+        cms_require_admin();
+        $pdo->exec('DELETE FROM error_logs');
+        cms_json(['ok' => true, 'errorLogs' => []]);
+    }
+
+    if (!gs_has_master_consent()) {
+        cms_json(['ok' => false, 'error' => 'Bitte zuerst im Onboarding der Datenschutz-Erklärung zustimmen.'], 403);
+    }
+
     if ($action === 'save_all') {
         $saveTamper = gs_verify_integrity();
         if (!empty($saveTamper['tampered'])) {
@@ -1910,6 +2125,16 @@ if ($method === 'POST') {
             cms_write_json('data/site.json', $input['site']);
         }
         if (isset($input['layout']) && is_array($input['layout'])) {
+            $oldLayout = cms_read_json('data/layout.json');
+            $oldPages = is_array($oldLayout['pages'] ?? null) ? array_keys($oldLayout['pages']) : [];
+            $newPages = is_array($input['layout']['pages'] ?? null) ? array_keys($input['layout']['pages']) : [];
+            $addedPages = array_diff($newPages, $oldPages);
+            if (!empty($addedPages) && !gs_rate_limit('create_page', 1, 1800)) {
+                cms_json([
+                    'ok'    => false,
+                    'error' => 'Seitenerstellungs-Cooldown aktiv: Pro IP-Adresse kann nur alle 30 Minuten eine neue Seite erstellt werden.',
+                ], 429);
+            }
             cms_write_json('data/layout.json', $input['layout']);
             // Falls neue Seiten im CMS angelegt wurden, automatisch die passenden HTML-Shells erzeugen
             $brandName = $input['site']['brand']['name'] ?? 'Gamet Studios';
@@ -1952,13 +2177,19 @@ if ($method === 'POST') {
         }
         if (is_admin() && isset($input['systemSettings']) && is_array($input['systemSettings'])) {
             $s = $input['systemSettings'];
-            foreach (['discord_webhook_url', 'discord_role_id', 'site_url', 'turnstile_site_key', 'turnstile_secret_key'] as $sk) {
+            foreach (['discord_webhook_url', 'discord_role_id', 'site_url', 'turnstile_site_key', 'turnstile_secret_key', 'cloud_core_url', 'smtp_host', 'smtp_port', 'smtp_encryption', 'smtp_user', 'smtp_from'] as $sk) {
                 if (array_key_exists($sk, $s)) {
                     set_setting($sk, (string) $s[$sk]);
                 }
             }
             if (!empty($s['gemini_api_key'])) {
                 set_setting('gemini_api_key', trim((string) $s['gemini_api_key']));
+            }
+            if (!empty($s['cloud_core_secret'])) {
+                set_setting('cloud_core_secret', trim((string) $s['cloud_core_secret']));
+            }
+            if (!empty($s['smtp_pass'])) {
+                set_setting('smtp_pass', (string) $s['smtp_pass']);
             }
         }
 
@@ -1983,6 +2214,87 @@ if ($method === 'POST') {
 
         $sitemapOk = cms_generate_sitemap();
         $llmsOk = gs_generate_llms_txt($root, $curSite, $curLayout, $curProjDe, $curJournal);
+
+        $cloudStats = ['configured' => gs_cloud_configured(), 'indexed' => 0, 'ogGenerated' => 0, 'backup' => false];
+        if (gs_cloud_configured()) {
+            foreach ($curJournal as $post) {
+                if (($post['status'] ?? 'published') === 'draft' || empty($post['slug'])) {
+                    continue;
+                }
+                $idxRes = gs_cloud_call('/v1/search/index', [
+                    'id'    => 'journal:' . (string) $post['slug'],
+                    'title' => (string) ($post['title'] ?? ''),
+                    'body'  => trim((string) ($post['excerpt'] ?? '') . "\n" . (string) ($post['content'] ?? '') . "\n" . (string) ($post['tags'] ?? '')),
+                ], 4);
+                if (!empty($idxRes['ok'])) {
+                    $cloudStats['indexed']++;
+                }
+            }
+
+            $seoGeo = cms_read_json('data/seo-geo.json');
+            if (is_array($seoGeo) && !empty($seoGeo)) {
+                $ogDir = $root . '/assets/images/og';
+                if (!is_dir($ogDir)) {
+                    @mkdir($ogDir, 0775, true);
+                }
+                $brandName = (string) ($curSite['brand']['name'] ?? 'Gamet Studios');
+                $seoChanged = false;
+                $ogBudget = 4;
+                foreach ($seoGeo as $key => &$entry) {
+                    if ($ogBudget <= 0 || !is_array($entry) || empty($entry['seo_title'])) {
+                        continue;
+                    }
+                    $safeName = preg_replace('/[^a-zA-Z0-9_-]/', '-', (string) $key);
+                    $relOg = '/assets/images/og/' . $safeName . '.png';
+                    $absOg = $root . $relOg;
+                    if (!empty($entry['og_image']) && is_file($root . $entry['og_image'])) {
+                        continue;
+                    }
+                    $ogRes = gs_cloud_call('/v1/og/render', [
+                        'title'    => (string) ($entry['og_title'] ?? $entry['seo_title']),
+                        'subtitle' => (string) ($entry['meta_description'] ?? ''),
+                        'brand'    => $brandName,
+                        'badge'    => str_starts_with((string) $key, 'journal:') ? 'JOURNAL' : 'PROJEKT',
+                    ], 8);
+                    if (!empty($ogRes['ok']) && !empty($ogRes['json']['pngBase64'])) {
+                        $png = base64_decode((string) $ogRes['json']['pngBase64'], true);
+                        if ($png !== false && strlen($png) > 100) {
+                            file_put_contents($absOg, $png);
+                            $entry['og_image'] = $relOg;
+                            $seoChanged = true;
+                            $cloudStats['ogGenerated']++;
+                            $ogBudget--;
+                        }
+                    }
+                }
+                unset($entry);
+                if ($seoChanged) {
+                    cms_write_json('data/seo-geo.json', $seoGeo);
+                }
+            }
+
+            $today = date('Y-m-d');
+            if (get_setting('gs_cloud_last_backup_date', '') !== $today) {
+                $bkpRes = gs_cloud_call('/v1/backup/put', [
+                    'date' => $today,
+                    'data' => [
+                        'site'       => $curSite,
+                        'layout'     => $curLayout,
+                        'pagesDe'    => $curPagesDe,
+                        'pagesEn'    => $curPagesEn,
+                        'projectsDe' => $curProjDe,
+                        'projectsEn' => $curProjEn,
+                        'journal'    => $curJournal,
+                        'seoGeo'     => cms_read_json('data/seo-geo.json'),
+                    ],
+                ], 10);
+                if (!empty($bkpRes['ok'])) {
+                    set_setting('gs_cloud_last_backup_date', $today);
+                    $cloudStats['backup'] = true;
+                }
+            }
+        }
+
         cms_safe_log_audit(current_user(), 'save_all', 'Inhalte & Konfiguration gespeichert');
 
         cms_json([
@@ -1992,12 +2304,14 @@ if ($method === 'POST') {
             'sitemap'        => $sitemapOk,
             'llmsTxt'        => $llmsOk,
             'geminiSeo'      => $geminiStats,
+            'cloudCore'      => $cloudStats,
             'seoGeo'         => cms_read_json('data/seo-geo.json'),
             'journal'        => cms_load_journal_posts(),
             'unusedImages'   => cms_find_unused_images(),
             'systemSettings' => is_admin() ? cms_load_system_settings() : [],
             'snapshots'      => is_admin() ? cms_list_snapshots() : [],
             'auditLog'       => is_admin() ? cms_safe_get_audit_log(60) : [],
+            'errorLogs'      => is_admin() ? gs_get_error_logs(100) : [],
         ]);
     }
 
@@ -2150,6 +2464,14 @@ if ($method === 'POST') {
             'turnstile_site_key',
             'turnstile_secret_key',
             'gemini_api_key',
+            'cloud_core_url',
+            'cloud_core_secret',
+            'smtp_host',
+            'smtp_port',
+            'smtp_encryption',
+            'smtp_user',
+            'smtp_pass',
+            'smtp_from',
             'oidc_enabled',
             'oidc_issuer',
             'oidc_client_id',
@@ -2160,7 +2482,7 @@ if ($method === 'POST') {
         ];
         foreach ($allowedSettings as $sk) {
             if (array_key_exists($sk, $settings)) {
-                if ($sk === 'gemini_api_key' && trim((string) $settings[$sk]) === '') {
+                if (($sk === 'gemini_api_key' || $sk === 'cloud_core_secret' || $sk === 'smtp_pass') && trim((string) $settings[$sk]) === '') {
                     continue;
                 }
                 set_setting($sk, trim((string) $settings[$sk]));

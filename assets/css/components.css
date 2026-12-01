@@ -452,6 +452,8 @@ gs-hero {
   position: absolute;
   inset: -100px 0 -280px 0;
   background: var(--gradient-hero);
+  filter: blur(60px);
+  transform: translate3d(0, 0, 0);
   pointer-events: none;
 }
 
@@ -699,10 +701,11 @@ gs-feature-cards { display: block; }
   position: absolute;
   top: 5%;
   right: -8%;
-  width: 540px;
-  height: 540px;
+  width: 480px;
+  height: 480px;
   border-radius: 50%;
-  background: radial-gradient(circle, rgba(var(--accent-2), 0.13) 0%, transparent 70%);
+  background: radial-gradient(circle, rgba(var(--accent-2), 0.13) 0%, transparent 68%);
+  filter: blur(40px);
   pointer-events: none;
 }
 
@@ -711,10 +714,11 @@ gs-feature-cards { display: block; }
   position: absolute;
   bottom: 5%;
   left: -6%;
-  width: 580px;
-  height: 580px;
+  width: 520px;
+  height: 520px;
   border-radius: 50%;
-  background: radial-gradient(circle, rgba(var(--accent-rgb), 0.11) 0%, transparent 70%);
+  background: radial-gradient(circle, rgba(var(--accent-rgb), 0.11) 0%, transparent 68%);
+  filter: blur(45px);
   pointer-events: none;
 }
 
@@ -1041,6 +1045,7 @@ gs-projects-grid { display: block; }
   position: absolute;
   inset: 0;
   transform: scale(1.12);
+  will-change: transform;
 }
 
 .gs-project-card__media img {
@@ -1579,7 +1584,7 @@ gs-member-detail { display: block; }
   height: 100%;
   width: 0%;
   border-radius: inherit;
-  background: var(--accent);
+  background: var(--gradient-accent);
 }
 
 @media (max-width: 880px) {
@@ -2397,7 +2402,7 @@ main > [data-transition="surface-melt"]::before {
   position: absolute;
   top: -320px;
   left: 50%;
-  transform: translateX(-50%);
+  transform: translate3d(-50%, 0, 0);
   width: min(1200px, 130vw);
   height: 640px;
   background: radial-gradient(
@@ -2418,7 +2423,7 @@ main > [data-transition="ambient-crossfade"]::before {
   position: absolute;
   top: -340px;
   left: 50%;
-  transform: translateX(-50%);
+  transform: translate3d(-50%, 0, 0);
   width: min(1360px, 140vw);
   height: 680px;
   background:
@@ -2435,7 +2440,7 @@ main > [data-transition="mist-dissolve"]::before {
   position: absolute;
   top: -300px;
   left: 50%;
-  transform: translateX(-50%);
+  transform: translate3d(-50%, 0, 0);
   width: min(1100px, 120vw);
   height: 600px;
   background: radial-gradient(
@@ -2456,7 +2461,7 @@ main > [data-transition="warm-fade"]::before {
   position: absolute;
   top: -320px;
   left: 50%;
-  transform: translateX(-50%);
+  transform: translate3d(-50%, 0, 0);
   width: min(1280px, 135vw);
   height: 640px;
   background:
@@ -2472,7 +2477,7 @@ main > [data-transition="diagonal-fade"]::before {
   position: absolute;
   top: -300px;
   left: 50%;
-  transform: translateX(-50%) rotate(-8deg);
+  transform: translate3d(-50%, 0, 0) rotate(-8deg);
   width: min(1240px, 130vw);
   height: 580px;
   background: radial-gradient(
@@ -2512,6 +2517,7 @@ main > [data-transition="diagonal-fade"]::before {
   height: 100%;
   object-fit: var(--sec-bg-fit, cover);
   opacity: var(--sec-bg-opacity, 0.32);
+  transform: translate3d(0, 0, 0);
   transition: opacity 0.4s ease;
   -webkit-mask-image: var(--sec-mask-x, none);
   mask-image: var(--sec-mask-x, none);
@@ -3291,76 +3297,4 @@ html[data-cms-preview="true"] .gs-splash {
 .gs-footer__cmss-badge:hover {
   border-color: var(--border-strong);
   color: var(--fg);
-}
-
-/* WYSIWYG Inline-Editor & Resize-Handles (nur im ?cms_preview=1 Modus) */
-#gs-wysiwyg-bar {
-  position: fixed;
-  z-index: 99999;
-  display: none;
-  align-items: center;
-  gap: 0.25rem;
-  padding: 0.3rem 0.45rem;
-  border-radius: 10px;
-  background: rgba(16, 16, 20, 0.94);
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
-  backdrop-filter: blur(10px);
-}
-#gs-wysiwyg-bar button {
-  border: none;
-  background: transparent;
-  color: #e4e4e7;
-  font-size: 12px;
-  font-weight: 600;
-  padding: 0.28rem 0.5rem;
-  border-radius: 6px;
-  cursor: pointer;
-}
-#gs-wysiwyg-bar button:hover {
-  background: rgba(255, 255, 255, 0.12);
-  color: #fff;
-}
-.gs-wysiwyg-editing {
-  outline: 2px solid var(--accent, #ba52ba) !important;
-  outline-offset: 6px;
-  border-radius: 6px;
-  background: rgba(186, 82, 186, 0.08);
-  cursor: text !important;
-}
-html[data-cms-preview="true"] [data-wysiwyg-bound="1"]:hover:not(.gs-wysiwyg-editing) {
-  outline: 1.5px dashed rgba(45, 205, 255, 0.6);
-  outline-offset: 4px;
-  border-radius: 4px;
-  cursor: text;
-}
-html[data-cms-preview="true"] main > [data-cms-sec-id].gs-pb-selected {
-  outline: 2px solid rgba(45, 205, 255, 0.75) !important;
-  outline-offset: -2px;
-}
-.gs-pb-resize-handle {
-  position: absolute;
-  right: 8px;
-  bottom: 8px;
-  z-index: 950;
-  width: 22px;
-  height: 22px;
-  border-radius: 6px;
-  background: rgba(16, 16, 20, 0.88);
-  border: 1px solid rgba(255, 255, 255, 0.28);
-  color: #fff;
-  font-size: 12px;
-  display: none;
-  align-items: center;
-  justify-content: center;
-  cursor: nwse-resize;
-  user-select: none;
-}
-html[data-cms-preview="true"] [data-cms-sec-id]:hover .gs-pb-resize-handle,
-html[data-cms-preview="true"] [data-cms-sec-id].gs-pb-selected .gs-pb-resize-handle,
-html[data-cms-preview="true"] .gs-cb__layout-item:hover .gs-pb-resize-handle {
-  display: inline-flex;
-}
-html[data-cms-preview="true"] .gs-cb__layout-item {
-  position: relative;
 }

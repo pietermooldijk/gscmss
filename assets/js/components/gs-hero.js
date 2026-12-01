@@ -1,7 +1,7 @@
 /* <gs-hero data-key="home" [data-variant="sm"]> */
 
 import { loadData } from "../core/data-loader.js";
-import { animateReveal, animateTextReveal, bindMagnetic, animateHeroGlow } from "../core/animations.js";
+import { animateReveal, animateTextReveal, animateHeroGlow } from "../core/animations.js";
 
 class GsHero extends HTMLElement {
   async connectedCallback() {
@@ -22,8 +22,7 @@ class GsHero extends HTMLElement {
     const cta = (hero.ctas || [])
       .map((c, i) => {
         const cls = i === 0 ? "btn btn--primary btn--lg" : "btn btn--ghost btn--lg";
-        const magnetic = i === 0 ? 'data-magnetic="0.2"' : "";
-        return `<a class="${cls}" href="${c.href}" ${magnetic}>${c.label}</a>`;
+        return `<a class="${cls}" href="${c.href}">${c.label}</a>`;
       })
       .join("");
 
@@ -54,7 +53,6 @@ class GsHero extends HTMLElement {
     queueMicrotask(() => {
       animateTextReveal(this);
       animateReveal(this);
-      bindMagnetic(this);
       animateHeroGlow(this);
     });
   }

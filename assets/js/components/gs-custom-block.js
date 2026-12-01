@@ -13,10 +13,13 @@ function escHtml(s) {
     .replace(/"/g, "&quot;");
 }
 
-function youtubeEmbedUrl(rawUrl) {
+function videoEmbedUrl(rawUrl) {
   const u = String(rawUrl || "").trim();
-  const m = u.match(/(?:youtube\.com\/watch\?v=|youtu\.be\/|youtube\.com\/embed\/)([A-Za-z0-9_-]{6,})/);
-  return m ? `https://www.youtube-nocookie.com/embed/${m[1]}` : "";
+  const yt = u.match(/(?:youtube\.com\/(?:watch\?v=|embed\/|shorts\/)|youtu\.be\/)([A-Za-z0-9_-]{6,})/);
+  if (yt) return `https://www.youtube-nocookie.com/embed/${yt[1]}`;
+  const vm = u.match(/(?:player\.)?vimeo\.com\/(?:video\/|channels\/[^/]+\/|groups\/[^/]+\/videos\/)?(\d{6,})(?:\/([A-Za-z0-9]+))?/);
+  if (vm) return `https://player.vimeo.com/video/${vm[1]}${vm[2] ? `?h=${encodeURIComponent(vm[2])}` : ""}`;
+  return "";
 }
 
 function renderBlockPiece(d) {
@@ -66,12 +69,12 @@ function renderBlockPiece(d) {
     `;
   }
   if (type === "video") {
-    const yt = youtubeEmbedUrl(d.videoUrl);
-    const videoHtml = yt
-      ? `<div class="gs-cb__video-wrap"><iframe src="${escHtml(yt)}" title="${escHtml(d.title || "Video")}" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture" allowfullscreen loading="lazy"></iframe></div>`
+    const embed = videoEmbedUrl(d.videoUrl);
+    const videoHtml = embed
+      ? `<div class="gs-cb__video-wrap"><iframe src="${escHtml(embed)}" title="${escHtml(d.title || "Video")}" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen" allowfullscreen loading="lazy"></iframe></div>`
       : d.videoUrl
         ? `<div class="gs-cb__video-wrap"><video src="${escHtml(d.videoUrl)}" controls playsinline preload="metadata"></video></div>`
-        : `<div class="gs-cb__video-placeholder">${lang === "de" ? "Video-URL im CMSS eintragen (MP4 oder YouTube)" : "Enter video URL in CMSS (MP4 or YouTube)"}</div>`;
+        : `<div class="gs-cb__video-placeholder">${lang === "de" ? "Video-URL im CMSS eintragen (YouTube, Vimeo oder MP4)" : "Enter video URL in CMSS (YouTube, Vimeo or MP4)"}</div>`;
     return `
       <div class="gs-cb__video" data-reveal>
         ${d.title ? `<h2 class="gs-cb__title" style="margin-bottom:1rem;">${d.title}</h2>` : ""}

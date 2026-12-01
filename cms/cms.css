@@ -2,6 +2,62 @@
    Gamet Studios CMSS — Clean, Airy Single-Sidebar Interface
    ========================================================================== */
 
+html[data-theme="light"] {
+  --bg: #f6f6f8;
+  --surface: #ffffff;
+  --surface-hover: #f0f0f4;
+  --bg-card: #ffffff;
+  --fg: #111115;
+  --fg-muted: #52525b;
+  --fg-subtle: #71717a;
+  --border: rgba(17, 17, 21, 0.1);
+  --border-strong: rgba(17, 17, 21, 0.2);
+}
+
+html[data-theme="light"] .cms-topbar__left img,
+html[data-theme="light"] .cms-login__logo {
+  filter: invert(1);
+}
+
+/* Fullscreen Animated Onboarding & Consent Gate */
+@keyframes cmsOnbFadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes cmsOnbCardUp {
+  from { opacity: 0; transform: translateY(22px) scale(0.975); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+.cms-onb-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 99990;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: clamp(1rem, 4vw, 3rem);
+  background: radial-gradient(circle at 20% 15%, rgba(186, 82, 186, 0.16), transparent 45%),
+              radial-gradient(circle at 85% 85%, rgba(45, 205, 255, 0.12), transparent 40%),
+              rgba(8, 8, 11, 0.94);
+  backdrop-filter: blur(22px);
+  animation: cmsOnbFadeIn 320ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+html[data-theme="light"] .cms-onb-overlay {
+  background: radial-gradient(circle at 20% 15%, rgba(168, 77, 168, 0.10), transparent 45%),
+              rgba(246, 246, 248, 0.95);
+}
+.cms-onb-card {
+  width: min(740px, 100%);
+  max-height: 92vh;
+  overflow: auto;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 20px;
+  padding: clamp(1.5rem, 3.5vw, 2.5rem);
+  box-shadow: 0 32px 90px rgba(0, 0, 0, 0.55);
+  animation: cmsOnbCardUp 420ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
 html,
 body {
   height: 100vh;

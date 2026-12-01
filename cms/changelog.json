@@ -1,6 +1,21 @@
 {
-  "latestId": "1.5.0",
+  "latestId": "1.6.0",
   "releases": [
+    {
+      "id": "1.6.0",
+      "version": "1.6",
+      "type": "update",
+      "title": "Gamet Studios CMSS v1.6 — Cloud Core C++20, Fullscreen-Onboarding & Sicherheit",
+      "date": "2026-12-01",
+      "changes": [
+        "Gamet Studios Cloud Core (C++20 Docker-Backend): Schnelle Journal-Volltextsuche, automatische 1200×630 OpenGraph-Vorschaubilder aus Gemini SEO/GEO, tägliche Cloud-Backups und 1-Klick PDF-Export für Postfach-Anfragen & Bewerbungen.",
+        "Fullscreen-Onboarding mit Datenschutz-Consent-Gate: Animierter 3-Schritte-Startassistent (Projektname, Dark/White Mode, Clean-Design, Wo-ist-was-Tour) — verbindet sich erst nach ausdrücklicher Einwilligung zur IP-Speicherung, Seitenprüfung & Remote-Sperre mit Masterserver & Cloud Core.",
+        "Bot- & DDoS-Schutz: 30-Minuten-Cooldown pro IP-Adresse beim Erstellen neuer Seiten, Rate-Limits auf Suche/Passwort-Reset/Error-Logs, Payload-Größenlimit (26 MB) und Sicherheits-Header.",
+        "Team-Login Passwort-Reset per E-Mail (noreply@gametstudios.media) über integrierten SMTP-Client inkl. Brute-Force- & Bot-Rate-Limit.",
+        "Zentrales Error-Log im System-Tab: Protokolliert aufpoppende Fehler-Toasts sowie JS-/Promise-Fehler automatisch in SQLite.",
+        "YouTube- & Vimeo-Video-Einbettung in Video-Blöcken und Journal-Artikeln, vereinfachte Hero-Button-Hover-Animation sowie Option für komplett cleanes Design ohne Farbpunkte oder Verläufe."
+      ]
+    },
     {
       "id": "1.5.0",
       "version": "1.5",

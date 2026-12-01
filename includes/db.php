@@ -118,6 +118,32 @@ function get_db(): PDO
     ');
     $pdo->exec('CREATE INDEX IF NOT EXISTS idx_app_records_ns ON app_records(namespace)');
 
+    // Error-Log für CMSS- & Client-Fehlermeldungen
+    $pdo->exec('
+        CREATE TABLE IF NOT EXISTS error_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            level TEXT NOT NULL DEFAULT "error",
+            source TEXT NOT NULL DEFAULT "cms",
+            message TEXT NOT NULL,
+            context_json TEXT NOT NULL DEFAULT "{}",
+            ip TEXT NOT NULL DEFAULT "",
+            created_at TEXT NOT NULL
+        )
+    ');
+
+    // Passwort-Reset-Tokens (Team-Login)
+    $pdo->exec('
+        CREATE TABLE IF NOT EXISTS password_resets (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            token_hash TEXT NOT NULL,
+            expires_at INTEGER NOT NULL,
+            used_at TEXT,
+            created_at TEXT NOT NULL
+        )
+    ');
+    $pdo->exec('CREATE INDEX IF NOT EXISTS idx_pw_reset_hash ON password_resets(token_hash)');
+
     // TTL Cache für Engine & Apps
     $pdo->exec('
         CREATE TABLE IF NOT EXISTS app_cache (

@@ -679,7 +679,7 @@ def build_journal_pages():
         }
         meta_block = build_meta_block(
             cfg,
-            image=cover if cover else None,
+            image=ai_seo.get("og_image") or (cover if cover else None),
             image_alt=title,
             og_type="article",
         )

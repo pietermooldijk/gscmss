@@ -147,17 +147,36 @@ function getImageCreditRenderer() {
 }
 
 /** Markdown → HTML via marked (CDN). Fallback: Plain Paragraphs. */
+function embedVideoParagraphs(html) {
+  return String(html || "").replace(
+    /<p>(?:<a[^>]*href="(https?:\/\/[^"]+)"[^>]*>[^<]*<\/a>|(https?:\/\/[^\s<]+))<\/p>/gi,
+    (full, hrefUrl, plainUrl) => {
+      const raw = hrefUrl || plainUrl || "";
+      const yt = raw.match(/(?:youtube\.com\/(?:watch\?v=|embed\/|shorts\/)|youtu\.be\/)([A-Za-z0-9_-]{6,})/);
+      if (yt) {
+        return `<div class="gs-cb__video-wrap" style="margin:1.5rem 0;"><iframe src="https://www.youtube-nocookie.com/embed/${yt[1]}" title="YouTube Video" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen" allowfullscreen loading="lazy"></iframe></div>`;
+      }
+      const vm = raw.match(/(?:player\.)?vimeo\.com\/(?:video\/|channels\/[^/]+\/|groups\/[^/]+\/videos\/)?(\d{6,})(?:\/([A-Za-z0-9]+))?/);
+      if (vm) {
+        const h = vm[2] ? `?h=${encodeURIComponent(vm[2])}` : "";
+        return `<div class="gs-cb__video-wrap" style="margin:1.5rem 0;"><iframe src="https://player.vimeo.com/video/${vm[1]}${h}" title="Vimeo Video" allow="autoplay; fullscreen; picture-in-picture" allowfullscreen loading="lazy"></iframe></div>`;
+      }
+      return full;
+    }
+  );
+}
+
 export function renderMarkdown(text) {
   if (!text) return "";
   if (typeof window.marked !== "undefined") {
-    return window.marked.parse(text, {
+    return embedVideoParagraphs(window.marked.parse(text, {
       gfm: true,
       breaks: false,
       renderer: getImageCreditRenderer(),
-    });
+    }));
   }
-  return text
+  return embedVideoParagraphs(text
     .split(/\n\n+/)
     .map((p) => `<p>${p.replace(/\n/g, "<br>")}</p>`)
-    .join("");
+    .join(""));
 }

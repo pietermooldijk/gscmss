@@ -15,7 +15,7 @@ import "./gs-projects-grid.js";
 import "./gs-project-detail.js";
 import "./gs-team-grid.js";
 import "./gs-member-detail.js";
-import "./gs-journal-list.js";
+import "./gs-journal-list.js?v=1.5.1";
 import "./gs-journal-post.js";
 import "./gs-text-block.js";
 import "./gs-custom-block.js";
