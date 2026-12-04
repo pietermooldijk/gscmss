@@ -1,6 +1,6 @@
 ---
 title: Willkommen im Journal
-date: 2026-12-01
+date: 2026-12-04
 excerpt: Ein erster Platzhalter-Artikel im Markdown-Format.
 category: Info
 author: Redaktion

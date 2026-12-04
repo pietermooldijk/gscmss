@@ -2105,6 +2105,134 @@ if ($method === 'POST') {
         cms_json(['ok' => false, 'error' => 'Bitte zuerst im Onboarding der Datenschutz-Erklärung zustimmen.'], 403);
     }
 
+    if ($action === 'remote_core_update') {
+        cms_require_admin();
+        $tamperRemote = gs_verify_integrity();
+        if (!empty($tamperRemote['tampered'])) {
+            cms_json(['ok' => false, 'error' => 'Remote-Update verweigert: Integritätsprüfung fehlgeschlagen (' . $tamperRemote['file'] . ').'], 403);
+        }
+        $hubRemote = gs_telemetry_sync(true);
+        if (!empty($hubRemote['disabled'])) {
+            cms_json(['ok' => false, 'error' => 'Remote-Update verweigert: Diese Instanz ist im Lizenz-Hub gesperrt.'], 403);
+        }
+        if (!class_exists('ZipArchive')) {
+            cms_json(['ok' => false, 'error' => 'PHP ZipArchive-Erweiterung ist auf diesem Server nicht aktiv.'], 500);
+        }
+        if (!function_exists('curl_init')) {
+            cms_json(['ok' => false, 'error' => 'PHP cURL ist auf diesem Server nicht aktiv.'], 500);
+        }
+
+        $respHeaders = [];
+        $ch = curl_init(GS_HUB_ENDPOINT);
+        curl_setopt_array($ch, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_POST           => true,
+            CURLOPT_POSTFIELDS     => json_encode([
+                'action'  => 'download_core_update',
+                'site_id' => gs_instance_id(),
+            ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+            CURLOPT_HTTPHEADER     => ['Content-Type: application/json'],
+            CURLOPT_TIMEOUT        => 60,
+            CURLOPT_CONNECTTIMEOUT => 10,
+            CURLOPT_SSL_VERIFYPEER => true,
+            CURLOPT_SSL_VERIFYHOST => 2,
+            CURLOPT_HEADERFUNCTION => static function ($curl, string $header) use (&$respHeaders): int {
+                $parts = explode(':', $header, 2);
+                if (count($parts) === 2) {
+                    $respHeaders[strtolower(trim($parts[0]))] = trim($parts[1]);
+                }
+                return strlen($header);
+            },
+        ]);
+        $zipBytes = curl_exec($ch);
+        $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $curlErr  = curl_error($ch);
+        unset($ch);
+
+        if (!is_string($zipBytes) || $zipBytes === '' || $httpCode < 200 || $httpCode >= 300) {
+            cms_json(['ok' => false, 'error' => 'Core-Update konnte nicht von der Masterseite geladen werden (' . ($curlErr ?: 'HTTP ' . $httpCode) . ').'], 502);
+        }
+
+        $sigB64 = $respHeaders['x-gs-update-signature'] ?? '';
+        if ($sigB64 === '' || !function_exists('openssl_verify')) {
+            cms_json(['ok' => false, 'error' => 'Remote-Update abgelehnt: Signatur vom Masterserver fehlt.'], 403);
+        }
+        $sigBin = base64_decode($sigB64, true);
+        if ($sigBin === false || @openssl_verify($zipBytes, $sigBin, GS_HUB_PUBLIC_KEY, OPENSSL_ALGO_SHA256) !== 1) {
+            cms_json(['ok' => false, 'error' => 'Remote-Update abgelehnt: RSA-SHA256-Signatur ungültig!'], 403);
+        }
+
+        $tmpZip = STORAGE_DIR . '/.ht_remote_core_' . bin2hex(random_bytes(6)) . '.zip';
+        file_put_contents($tmpZip, $zipBytes, LOCK_EX);
+
+        $zip = new ZipArchive();
+        if ($zip->open($tmpZip) !== true) {
+            @unlink($tmpZip);
+            cms_json(['ok' => false, 'error' => 'Heruntergeladene Core-Update-ZIP ist beschädigt.'], 400);
+        }
+        $coreSecret = defined('GS_CORE_UPDATE_SECRET') ? (string) GS_CORE_UPDATE_SECRET : '';
+        if ($coreSecret !== '') {
+            $zip->setPassword($coreSecret);
+        }
+
+        cms_create_snapshot(current_user(), 'Vor Remote-Core-Update');
+        $allowedPrefixes = ['cms/', 'api/', 'includes/', 'assets/js/', 'assets/css/', 'tools/', 'admin/', '.htaccess'];
+        $extractedCount = 0;
+        for ($i = 0; $i < $zip->numFiles; $i++) {
+            $relPath = ltrim(str_replace('\\', '/', (string) $zip->getNameIndex($i)), '/');
+            if ($relPath === '' || str_ends_with($relPath, '/') || str_contains($relPath, '..') || $relPath === 'includes/config.php') {
+                continue;
+            }
+            $isAllowed = false;
+            foreach ($allowedPrefixes as $pref) {
+                if ($relPath === $pref || str_starts_with($relPath, $pref)) {
+                    $isAllowed = true;
+                    break;
+                }
+            }
+            if (!$isAllowed) {
+                continue;
+            }
+            if ($coreSecret !== '') {
+                $stat = $zip->statIndex($i);
+                if (is_array($stat) && (int) ($stat['encryption_method'] ?? 0) === 0) {
+                    $zip->close();
+                    @unlink($tmpZip);
+                    cms_json(['ok' => false, 'error' => 'Remote-Update abgelehnt: Unverschlüsselter ZIP-Eintrag.'], 403);
+                }
+            }
+            $stream = $zip->getStream($zip->getNameIndex($i));
+            if (!$stream) {
+                $zip->close();
+                @unlink($tmpZip);
+                cms_json(['ok' => false, 'error' => 'Remote-Update konnte nicht entschlüsselt werden.'], 403);
+            }
+            $destPath = $root . '/' . $relPath;
+            $destDir = dirname($destPath);
+            if (!is_dir($destDir)) {
+                mkdir($destDir, 0755, true);
+            }
+            $out = fopen($destPath, 'wb');
+            if ($out) {
+                stream_copy_to_stream($stream, $out);
+                fclose($out);
+                @chmod($destPath, 0644);
+                $extractedCount++;
+            }
+            fclose($stream);
+        }
+        $zip->close();
+        @unlink($tmpZip);
+
+        $remoteVer = $respHeaders['x-gs-update-version'] ?? '';
+        cms_safe_log_audit(current_user(), 'remote_core_update', 'Remote-Core-Update installiert (' . $extractedCount . ' Dateien' . ($remoteVer ? ', v' . $remoteVer : '') . ')');
+        cms_json([
+            'ok'        => true,
+            'extracted' => $extractedCount,
+            'version'   => $remoteVer,
+        ]);
+    }
+
     if ($action === 'save_all') {
         $saveTamper = gs_verify_integrity();
         if (!empty($saveTamper['tampered'])) {

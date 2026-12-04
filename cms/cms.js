@@ -749,6 +749,25 @@ function renderApp() {
           </button>
         </div>
       </header>
+      ${(() => {
+        const upd = state.updateNotice || {};
+        const updVer = String(upd.latestVersion || '');
+        let dismissed = false;
+        try { dismissed = localStorage.getItem('gs_dismissed_update_' + updVer) === '1'; } catch {}
+        if (!upd.hasUpdate || dismissed) return '';
+        return `
+          <div id="cms-update-banner" style="display:flex; align-items:center; justify-content:space-between; gap:0.75rem; padding:0.45rem 1.25rem; background:rgba(45,205,255,0.12); border-bottom:1px solid rgba(45,205,255,0.35); font-size:12.5px;">
+            <div style="display:flex; align-items:center; gap:0.5rem;">
+              ${ci('rocket', 15)}
+              <span><strong>Neues CMSS-Update v${esc(updVer)}</strong> verfügbar${upd.latestTitle ? ` (${esc(upd.latestTitle)})` : ''} — deine Version: v${esc(upd.localVersion || verVal)}</span>
+            </div>
+            <div style="display:flex; align-items:center; gap:0.45rem;">
+              ${admin ? `<button type="button" class="btn btn--primary btn--sm" id="cms-banner-remote-update">Jetzt automatisch updaten</button>` : ''}
+              <button type="button" id="cms-banner-dismiss-update" title="Hinweis ausblenden (bleibt im Dashboard sichtbar)" style="background:none; border:none; color:var(--fg-muted); cursor:pointer; font-size:15px; line-height:1; padding:0.2rem 0.35rem;">✕</button>
+            </div>
+          </div>
+        `;
+      })()}
 
       <div class="cms-workspace ${state.tab === 'media' ? 'is-media-mode' : ''}" id="cms-workspace">
         <aside class="cms-sidebar" id="cms-sidebar"></aside>
@@ -855,6 +874,13 @@ function renderApp() {
     applyCmsTheme(cur === 'dark' ? 'light' : 'dark');
   });
   document.getElementById('cms-onboarding-btn')?.addEventListener('click', () => showOnboardingModal(true));
+
+  document.getElementById('cms-banner-dismiss-update')?.addEventListener('click', () => {
+    const updVer = String(state.updateNotice?.latestVersion || '');
+    try { localStorage.setItem('gs_dismissed_update_' + updVer, '1'); } catch {}
+    document.getElementById('cms-update-banner')?.remove();
+  });
+  document.getElementById('cms-banner-remote-update')?.addEventListener('click', (e) => runRemoteCoreUpdate(e.currentTarget));
 
   renderSidebar();
   hideCmsSplash();
@@ -1221,6 +1247,31 @@ function renderSidebar(preserveScroll = true) {
   }
 }
 
+async function runRemoteCoreUpdate(btnEl = null) {
+  if (!confirm('Core-Update jetzt verschlüsselt & signiert von der Masterseite laden und installieren? (Vorher wird automatisch ein Snapshot erstellt.)')) return;
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = 'Lädt & installiert...';
+  }
+  try {
+    const res = await fetch('/api/cms.php', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': state.csrf },
+      body: JSON.stringify({ action: 'remote_core_update', csrf: state.csrf }),
+    });
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error || 'Remote-Update fehlgeschlagen');
+    toast(`✓ Core-Update (${data.extracted || 0} Dateien) installiert! Seite wird neu geladen...`);
+    setTimeout(() => location.reload(), 1200);
+  } catch (err) {
+    toast('❌ ' + (err?.message || 'Remote-Update fehlgeschlagen'));
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = 'Remote-Update installieren';
+    }
+  }
+}
+
 function renderDashboardSidebar(sidebar) {
   const admin = isAdmin();
   const verVal = String(state.changelog?.releases?.[0]?.version || state.site?.version || '1.4').trim().replace(/^v/i, '');
@@ -1250,20 +1301,18 @@ function renderDashboardSidebar(sidebar) {
           </div>
           <div style="font-size:12px; color:var(--fg-muted); line-height:1.45; margin-bottom:0.65rem;">
             ${upd.latestTitle ? `<strong>${esc(upd.latestTitle)}</strong><br/>` : ''}
-            Auf unserem Discord findest du immer das neuste verschlüsselte Core-Update.
+            Signiertes &amp; verschlüsseltes Core-Update direkt von der Masterseite laden (oder manuell als ZIP einspielen).
           </div>
           <div style="display:flex; gap:0.4rem; flex-wrap:wrap;">
-            <a href="${esc(discordUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn--primary btn--sm" style="flex:1; justify-content:center; text-decoration:none;">
-              ${ci('external', 13)} Zum Discord
-            </a>
-            ${admin ? `<button type="button" class="btn btn--secondary btn--sm" id="cms-dash-go-export">Update einspielen</button>` : ''}
+            ${admin ? `<button type="button" class="btn btn--primary btn--sm" id="cms-dash-remote-update" style="flex:1; justify-content:center;">${ci('rocket', 13)} Remote-Update installieren</button>` : ''}
+            ${admin ? `<button type="button" class="btn btn--secondary btn--sm" id="cms-dash-go-export">Manuell (ZIP)</button>` : ''}
           </div>
         </div>
       ` : `
         <div class="cms-acc" style="padding:0.65rem 0.8rem;">
-          <div style="font-size:12px; color:var(--fg-muted); line-height:1.45;">
-            ${ci('check', 13)} System ist aktuell (<strong>v${esc(verVal)}</strong>). Neue Updates findest du immer auf unserem
-            <a href="${esc(discordUrl)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent); text-decoration:none; font-weight:600;">Discord</a>.
+          <div style="font-size:12px; color:var(--fg-muted); line-height:1.45; display:flex; align-items:center; justify-content:space-between; gap:0.5rem; flex-wrap:wrap;">
+            <span>${ci('check', 13)} System ist aktuell (<strong>v${esc(verVal)}</strong>).</span>
+            <a href="#" id="cms-dash-check-updates" style="color:var(--accent); text-decoration:underline; font-weight:600;">Auf Updates prüfen</a>
           </div>
         </div>
       `}
@@ -1339,6 +1388,25 @@ function renderDashboardSidebar(sidebar) {
     document.querySelectorAll('[data-tab]').forEach((b) => b.classList.toggle('is-active', b.getAttribute('data-tab') === tab));
     renderSidebar();
   };
+
+  document.getElementById('cms-dash-remote-update')?.addEventListener('click', (e) => runRemoteCoreUpdate(e.currentTarget));
+  document.getElementById('cms-dash-check-updates')?.addEventListener('click', async (e) => {
+    e.preventDefault();
+    const link = e.currentTarget;
+    link.textContent = 'Prüfe...';
+    try {
+      await fetch('/api/cms.php?action=hub_sync', { cache: 'no-store' });
+      await loadAll();
+      if (state.updateNotice?.hasUpdate) {
+        toast(`✓ Update v${state.updateNotice.latestVersion || ''} verfügbar!`);
+      } else {
+        toast(`✓ System ist aktuell (v${verVal})`);
+      }
+    } catch {
+      toast('❌ Update-Prüfung fehlgeschlagen');
+      link.textContent = 'Auf Updates prüfen';
+    }
+  });
 
   sidebar.querySelectorAll('[data-dash-tab]').forEach((el) => {
     el.addEventListener('click', () => goTab(el.getAttribute('data-dash-tab')));
