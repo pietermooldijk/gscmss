@@ -16,6 +16,21 @@ header('X-Frame-Options: SAMEORIGIN');
 header('X-Content-Type-Options: nosniff');
 header('Referrer-Policy: strict-origin-when-cross-origin');
 
+set_exception_handler(static function (Throwable $e): void {
+    if (function_exists('gs_log_error')) {
+        gs_log_error('php-exception', $e->getMessage(), [
+            'file' => basename($e->getFile()),
+            'line' => $e->getLine(),
+        ]);
+    }
+    if (!headers_sent()) {
+        http_response_code(500);
+        header('Content-Type: application/json; charset=utf-8');
+    }
+    echo json_encode(['ok' => false, 'error' => 'Interner Serverfehler (im Error-Log protokolliert).'], JSON_UNESCAPED_UNICODE);
+    exit;
+});
+
 $root = dirname(__DIR__);
 $pdo = get_db();
 
@@ -185,6 +200,9 @@ function cms_list_images(): array
                 continue;
             }
             $ext = strtolower(pathinfo($file, PATHINFO_EXTENSION));
+            if (preg_match('/-(400w|800w|1600w)\.webp$/i', $file) || preg_match('/-poster\.jpg$/i', $file)) {
+                continue;
+            }
             if (in_array($ext, ['jpg', 'jpeg', 'png', 'webp', 'gif', 'svg', 'ico', 'mp4', 'webm', 'mov'], true)) {
                 $out[] = [
                     'folder' => $f['key'],
@@ -198,9 +216,196 @@ function cms_list_images(): array
     return $out;
 }
 
+function cms_media_trash_dir(): string
+{
+    global $root;
+    $dir = $root . '/assets/images/.trash';
+    if (!is_dir($dir)) {
+        @mkdir($dir, 0775, true);
+    }
+    $ht = $dir . '/.htaccess';
+    if (!is_file($ht)) {
+        @file_put_contents($ht, "Require all denied\nDeny from all\n");
+    }
+    return $dir;
+}
+
+function cms_list_media_trash(): array
+{
+    $dir = cms_media_trash_dir();
+    $idxFile = $dir . '/.ht_trash.json';
+    $items = is_file($idxFile) ? (json_decode((string) file_get_contents($idxFile), true) ?: []) : [];
+    $now = time();
+    $kept = [];
+    $changed = false;
+    foreach ($items as $it) {
+        if (!is_array($it) || empty($it['id']) || empty($it['trashFile'])) {
+            $changed = true;
+            continue;
+        }
+        $exp = (int) ($it['expiresTs'] ?? 0);
+        $absTrash = $dir . '/' . basename((string) $it['trashFile']);
+        if (($exp > 0 && $now > $exp) || !is_file($absTrash)) {
+            @unlink($absTrash);
+            $changed = true;
+            continue;
+        }
+        $kept[] = $it;
+    }
+    if ($changed) {
+        @file_put_contents($idxFile, json_encode($kept, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), LOCK_EX);
+    }
+    return $kept;
+}
+
+function cms_load_media_meta(): array
+{
+    return cms_read_json('data/media-meta.json');
+}
+
+function cms_dsgvo_apply_retention(bool $force = false): int
+{
+    global $pdo;
+    $days = (int) get_setting('dsgvo_retention_days', '0');
+    if ($days <= 0) {
+        return 0;
+    }
+    $lastRun = (int) get_setting('gs_dsgvo_last_run', '0');
+    if (!$force && (time() - $lastRun) < 3600) {
+        return 0;
+    }
+    set_setting('gs_dsgvo_last_run', (string) time());
+    $cutoff = date('c', time() - ($days * 86400));
+    $mode = get_setting('dsgvo_mode', 'anonymize') === 'delete' ? 'delete' : 'anonymize';
+
+    if ($mode === 'delete') {
+        $stmt = $pdo->prepare('DELETE FROM submissions WHERE created_at < :cutoff');
+        $stmt->execute([':cutoff' => $cutoff]);
+        $cnt = $stmt->rowCount();
+    } else {
+        $stmt = $pdo->prepare(
+            "UPDATE submissions
+             SET name = '[Anonymisiert]', email = '', subject = '[DSGVO anonymisiert]', data_json = '{\"hinweis\":\"Automatisch nach Aufbewahrungsfrist anonymisiert\"}'
+             WHERE created_at < :cutoff AND name != '[Anonymisiert]'"
+        );
+        $stmt->execute([':cutoff' => $cutoff]);
+        $cnt = $stmt->rowCount();
+    }
+    if ($cnt > 0) {
+        cms_safe_log_audit(null, 'dsgvo_cleanup', $cnt . ' Einsendungen (' . $mode . ', älter als ' . $days . ' Tage)');
+    }
+    return $cnt;
+}
+
+function cms_load_active_sessions(array $user): array
+{
+    global $pdo;
+    if (function_exists('gs_prune_dead_sessions')) {
+        gs_prune_dead_sessions($pdo);
+    }
+    $curSid = session_id();
+    if (is_admin()) {
+        $rows = $pdo->query('SELECT id, session_id, user_id, user_email, user_name, ip, user_agent, created_at, last_seen FROM user_sessions WHERE revoked_at IS NULL ORDER BY last_seen DESC LIMIT 50')->fetchAll(PDO::FETCH_ASSOC);
+    } else {
+        $st = $pdo->prepare('SELECT id, session_id, user_id, user_email, user_name, ip, user_agent, created_at, last_seen FROM user_sessions WHERE revoked_at IS NULL AND user_id = :uid ORDER BY last_seen DESC LIMIT 20');
+        $st->execute([':uid' => (int) ($user['id'] ?? 0)]);
+        $rows = $st->fetchAll(PDO::FETCH_ASSOC);
+    }
+    $out = [];
+    foreach ($rows as $r) {
+        $out[] = [
+            'id'        => (int) $r['id'],
+            'userName'  => (string) $r['user_name'],
+            'userEmail' => (string) $r['user_email'],
+            'ip'        => (string) $r['ip'],
+            'userAgent' => (string) $r['user_agent'],
+            'createdAt' => (string) $r['created_at'],
+            'lastSeen'  => (string) $r['last_seen'],
+            'isCurrent' => ($curSid !== '' && $r['session_id'] === $curSid),
+        ];
+    }
+    return $out;
+}
+
+function cms_user_totp_enabled(array $user): bool
+{
+    global $pdo;
+    if (($user['auth_provider'] ?? 'local') !== 'local') {
+        return false;
+    }
+    $st = $pdo->prepare('SELECT totp_enabled FROM users WHERE id = :id LIMIT 1');
+    $st->execute([':id' => (int) ($user['id'] ?? 0)]);
+    return (int) $st->fetchColumn() === 1;
+}
+
+function cms_finalize_uploaded_media(string $converted, string $targetDir, string &$finalUrl): array
+{
+    $cloudOptimized = false;
+    if (gs_cloud_configured() && is_file($converted)) {
+        $convExt = strtolower(pathinfo($converted, PATHINFO_EXTENSION));
+        $baseNoExt = pathinfo($converted, PATHINFO_FILENAME);
+        $fSize = (int) @filesize($converted);
+        if (in_array($convExt, ['jpg', 'jpeg', 'png', 'webp'], true) && $fSize > 0 && $fSize <= 10 * 1024 * 1024) {
+            $opt = gs_cloud_call('/v1/media/optimize-image', [
+                'imageBase64' => base64_encode((string) file_get_contents($converted)),
+                'ext'         => $convExt,
+            ], 20);
+            if (!empty($opt['ok']) && is_array($opt['json']['variants'] ?? null)) {
+                foreach ($opt['json']['variants'] as $wKey => $b64) {
+                    $bin = base64_decode((string) $b64, true);
+                    if ($bin !== false && strlen($bin) > 64) {
+                        @file_put_contents($targetDir . '/' . $baseNoExt . '-' . preg_replace('/[^0-9a-z]/i', '', (string) $wKey) . '.webp', $bin, LOCK_EX);
+                        $cloudOptimized = true;
+                    }
+                }
+            }
+        } elseif (in_array($convExt, ['mp4', 'webm', 'mov'], true) && $fSize > 0 && $fSize <= 11 * 1024 * 1024) {
+            $vOpt = gs_cloud_call('/v1/media/optimize-video', [
+                'videoBase64' => base64_encode((string) file_get_contents($converted)),
+                'ext'         => $convExt,
+            ], 60);
+            if (!empty($vOpt['ok']) && !empty($vOpt['json']['mp4Base64'])) {
+                $mp4Bin = base64_decode((string) $vOpt['json']['mp4Base64'], true);
+                if ($mp4Bin !== false && strlen($mp4Bin) > 512) {
+                    $mp4Dest = $targetDir . '/' . $baseNoExt . '.mp4';
+                    if ($mp4Dest !== $converted) {
+                        @unlink($converted);
+                    }
+                    @file_put_contents($mp4Dest, $mp4Bin, LOCK_EX);
+                    @chmod($mp4Dest, 0644);
+                    $finalUrl = dirname($finalUrl) . '/' . basename($mp4Dest);
+                    $cloudOptimized = true;
+                    if (!empty($vOpt['json']['posterBase64'])) {
+                        $posBin = base64_decode((string) $vOpt['json']['posterBase64'], true);
+                        if ($posBin !== false && strlen($posBin) > 64) {
+                            @file_put_contents($targetDir . '/' . $baseNoExt . '-poster.jpg', $posBin, LOCK_EX);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    $mediaMeta = cms_load_media_meta();
+    $upExt = strtolower(pathinfo($converted, PATHINFO_EXTENSION));
+    if (in_array($upExt, ['jpg', 'jpeg', 'png', 'webp'], true) && empty($mediaMeta[$finalUrl]['alt'])) {
+        $genAlt = gs_gemini_image_alt($converted, 'de');
+        if ($genAlt !== null && $genAlt !== '') {
+            $curEntry = is_array($mediaMeta[$finalUrl] ?? null) ? $mediaMeta[$finalUrl] : [];
+            $curEntry['alt'] = $genAlt;
+            $curEntry['updatedAt'] = date('c');
+            $mediaMeta[$finalUrl] = $curEntry;
+            cms_write_json('data/media-meta.json', $mediaMeta);
+        }
+    }
+
+    return ['cloudOptimized' => $cloudOptimized, 'mediaMeta' => $mediaMeta];
+}
+
 function cms_load_submissions(): array
 {
     global $pdo;
+    cms_dsgvo_apply_retention(false);
     $rows = $pdo->query('SELECT * FROM submissions ORDER BY created_at DESC')->fetchAll(PDO::FETCH_ASSOC);
     foreach ($rows as &$r) {
         $r['id'] = (int) $r['id'];
@@ -484,6 +689,8 @@ function cms_load_system_settings(): array
         'smtp_pass'                => '',
         'smtp_pass_set'            => (trim(get_setting('smtp_pass', '')) !== ''),
         'smtp_from'                => get_setting('smtp_from', 'noreply@gametstudios.media'),
+        'dsgvo_retention_days'     => get_setting('dsgvo_retention_days', '0'),
+        'dsgvo_mode'               => get_setting('dsgvo_mode', 'anonymize'),
         'oidc_enabled'             => get_setting('oidc_enabled', '0'),
         'oidc_issuer'              => get_setting('oidc_issuer', ''),
         'oidc_client_id'           => get_setting('oidc_client_id', ''),
@@ -624,22 +831,73 @@ if ($method === 'GET') {
             $lines[] = $k . ': ' . $valStr;
         }
         $textBody = implode("\n", $lines);
+        $pdfBytes = '';
         if (gs_cloud_configured()) {
             $res = gs_cloud_call('/v1/pdf/submission', ['title' => $title, 'text' => $textBody], 10);
             if (!empty($res['ok']) && is_string($res['body'] ?? null) && str_starts_with($res['body'], '%PDF-')) {
-                header('Content-Type: application/pdf');
-                header('Content-Disposition: attachment; filename="anfrage-' . $subId . '.pdf"');
-                header('Content-Length: ' . strlen($res['body']));
-                echo $res['body'];
-                exit;
+                $pdfBytes = $res['body'];
             }
         }
-        header('Content-Type: text/html; charset=utf-8');
-        echo '<!doctype html><html lang="de"><head><meta charset="utf-8"><title>' . htmlspecialchars($title, ENT_QUOTES) . '</title>'
-            . '<style>body{font-family:system-ui,sans-serif;max-width:740px;margin:2rem auto;padding:1.5rem;color:#111;line-height:1.5}'
-            . 'pre{background:#f5f5f5;padding:1rem;border-radius:8px;white-space:pre-wrap;font-family:inherit}</style></head>'
-            . '<body><h1>' . htmlspecialchars($title, ENT_QUOTES) . '</h1><pre>' . htmlspecialchars($textBody, ENT_QUOTES) . '</pre>'
-            . '<script>window.print();</script></body></html>';
+        if ($pdfBytes === '') {
+            $pdfBytes = gs_build_a4_pdf($title, $lines);
+        }
+        header('Content-Type: application/pdf');
+        header('Content-Disposition: attachment; filename="anfrage-' . $subId . '.pdf"');
+        header('Content-Length: ' . strlen($pdfBytes));
+        header('Cache-Control: no-store');
+        echo $pdfBytes;
+        exit;
+    }
+    if (($_GET['action'] ?? '') === 'dsgvo_export') {
+        if (!$user) {
+            cms_json(['ok' => false, 'error' => 'Nicht angemeldet.'], 401);
+        }
+        $targetEmail = strtolower(trim((string) ($_GET['email'] ?? '')));
+        if ($targetEmail === '' || !filter_var($targetEmail, FILTER_VALIDATE_EMAIL)) {
+            cms_json(['ok' => false, 'error' => 'Ungültige E-Mail-Adresse.'], 400);
+        }
+        $rows = $pdo->query('SELECT * FROM submissions ORDER BY created_at DESC')->fetchAll(PDO::FETCH_ASSOC);
+        $matches = [];
+        foreach ($rows as $r) {
+            $fields = json_decode((string) ($r['data_json'] ?? '{}'), true) ?: [];
+            $rowEmail = strtolower(trim((string) ($r['email'] ?? ($fields['email'] ?? ''))));
+            if ($rowEmail === $targetEmail) {
+                $matches[] = ['row' => $r, 'fields' => $fields];
+            }
+        }
+        $retDays = (int) get_setting('dsgvo_retention_days', '0');
+        $title = 'DSGVO-Datenauskunft (Art. 15) - ' . $targetEmail;
+        $lines = [
+            'Betroffene Person (E-Mail): ' . $targetEmail,
+            'Erstellt am: ' . date('Y-m-d H:i:s'),
+            'Aufbewahrungsfrist: ' . ($retDays > 0 ? $retDays . ' Tage' : 'Manuelle Verwaltung'),
+            'Gefundene Datensätze: ' . count($matches),
+            str_repeat('=', 52),
+        ];
+        foreach ($matches as $idx => $m) {
+            $r = $m['row'];
+            $lines[] = '';
+            $lines[] = 'Datensatz #' . ($idx + 1) . ' (ID ' . $r['id'] . ' | ' . ($r['form_type'] ?? 'kontakt') . ' | ' . ($r['created_at'] ?? '') . ')';
+            foreach ($m['fields'] as $k => $v) {
+                $lines[] = '  ' . $k . ': ' . (is_scalar($v) ? (string) $v : (string) json_encode($v, JSON_UNESCAPED_UNICODE));
+            }
+        }
+        $textBody = implode("\n", $lines);
+        $pdfBytes = '';
+        if (gs_cloud_configured()) {
+            $res = gs_cloud_call('/v1/pdf/submission', ['title' => $title, 'text' => $textBody], 10);
+            if (!empty($res['ok']) && is_string($res['body'] ?? null) && str_starts_with($res['body'], '%PDF-')) {
+                $pdfBytes = $res['body'];
+            }
+        }
+        if ($pdfBytes === '') {
+            $pdfBytes = gs_build_a4_pdf($title, $lines);
+        }
+        header('Content-Type: application/pdf');
+        header('Content-Disposition: attachment; filename="dsgvo-auskunft-' . substr(hash('sha256', $targetEmail), 0, 8) . '.pdf"');
+        header('Content-Length: ' . strlen($pdfBytes));
+        header('Cache-Control: no-store');
+        echo $pdfBytes;
         exit;
     }
     $userCount = (int) $pdo->query('SELECT COUNT(*) FROM users')->fetchColumn();
@@ -1591,6 +1849,8 @@ DOC,
         'membersEn'       => cms_read_json('data/en/members.json'),
         'journal'         => cms_load_journal_posts(),
         'images'          => cms_list_images(),
+        'mediaTrash'      => cms_list_media_trash(),
+        'mediaMeta'       => cms_load_media_meta(),
         'submissions'     => cms_load_submissions(),
         'changelog'       => $changelogData,
         'updateNotice'    => gs_get_update_notice($changelogData),
@@ -1600,6 +1860,8 @@ DOC,
         'snapshots'       => is_admin() ? cms_list_snapshots() : [],
         'auditLog'        => is_admin() ? cms_safe_get_audit_log(60) : [],
         'errorLogs'       => is_admin() ? gs_get_error_logs(100) : [],
+        'activeSessions'  => cms_load_active_sessions($user),
+        'totpEnabled'     => cms_user_totp_enabled($user),
         'health'          => is_admin() ? cms_health_check() : [],
         'seoGeo'          => is_admin() ? cms_read_json('data/seo-geo.json') : [],
         'hasControlHub'   => is_admin() && is_dir($root . '/control'),
@@ -1850,14 +2112,17 @@ if ($method === 'POST') {
             @chmod($dest, 0644);
             $converted = cms_maybe_convert_webp($dest, $folder);
             $finalUrl = $relDir . '/' . basename($converted);
-            cms_safe_log_audit(current_user(), 'upload_image', $finalUrl);
+            $fin = cms_finalize_uploaded_media($converted, $targetDir, $finalUrl);
+            cms_safe_log_audit(current_user(), 'upload_image', $finalUrl . ($fin['cloudOptimized'] ? ' (Cloud Core)' : ''));
         }
         cms_json([
-            'ok'           => true,
-            'done'         => $isDone,
-            'uploaded'     => $finalUrl,
-            'images'       => $isDone ? cms_list_images() : [],
-            'unusedImages' => $isDone ? cms_find_unused_images() : [],
+            'ok'             => true,
+            'done'           => $isDone,
+            'uploaded'       => $finalUrl,
+            'cloudOptimized' => !empty($fin['cloudOptimized']),
+            'images'         => $isDone ? cms_list_images() : [],
+            'mediaMeta'      => $isDone ? ($fin['mediaMeta'] ?? cms_load_media_meta()) : [],
+            'unusedImages'   => $isDone ? cms_find_unused_images() : [],
         ]);
     }
 
@@ -1891,12 +2156,15 @@ if ($method === 'POST') {
         @chmod($dest, 0644);
         $converted = cms_maybe_convert_webp($dest, $folder);
         $finalUrl = '/assets/images/' . $folder . '/' . basename($converted);
-        cms_safe_log_audit(current_user(), 'upload_image', $finalUrl);
+        $fin = cms_finalize_uploaded_media($converted, $targetDir, $finalUrl);
+        cms_safe_log_audit(current_user(), 'upload_image', $finalUrl . ($fin['cloudOptimized'] ? ' (Cloud Core)' : ''));
         cms_json([
-            'ok'           => true,
-            'uploaded'     => $finalUrl,
-            'images'       => cms_list_images(),
-            'unusedImages' => cms_find_unused_images(),
+            'ok'             => true,
+            'uploaded'       => $finalUrl,
+            'cloudOptimized' => $fin['cloudOptimized'],
+            'images'         => cms_list_images(),
+            'mediaMeta'      => $fin['mediaMeta'],
+            'unusedImages'   => cms_find_unused_images(),
         ]);
     }
 
@@ -2033,6 +2301,24 @@ if ($method === 'POST') {
         $stmt->execute([':email' => $email]);
         $user = $stmt->fetch(PDO::FETCH_ASSOC);
         if ($user && password_verify($password, $user['password_hash'])) {
+            if ((int) ($user['totp_enabled'] ?? 0) === 1 && ($user['totp_secret'] ?? '') !== '') {
+                $totpCode = trim((string) ($input['totp_code'] ?? ''));
+                if ($totpCode === '') {
+                    cms_json([
+                        'ok'            => false,
+                        'totp_required' => true,
+                        'error'         => 'Bitte den 6-stelligen 2FA-Code aus deiner Authenticator-App eingeben.',
+                    ], 401);
+                }
+                if (!gs_totp_verify((string) $user['totp_secret'], $totpCode, 1)) {
+                    record_failed_login($clientIp);
+                    cms_json([
+                        'ok'            => false,
+                        'totp_required' => true,
+                        'error'         => '2FA-Code ungültig.',
+                    ], 401);
+                }
+            }
             clear_failed_logins($clientIp);
             login($user);
             cms_json([
@@ -2305,7 +2591,7 @@ if ($method === 'POST') {
         }
         if (is_admin() && isset($input['systemSettings']) && is_array($input['systemSettings'])) {
             $s = $input['systemSettings'];
-            foreach (['discord_webhook_url', 'discord_role_id', 'site_url', 'turnstile_site_key', 'turnstile_secret_key', 'cloud_core_url', 'smtp_host', 'smtp_port', 'smtp_encryption', 'smtp_user', 'smtp_from'] as $sk) {
+            foreach (['discord_webhook_url', 'discord_role_id', 'site_url', 'turnstile_site_key', 'turnstile_secret_key', 'cloud_core_url', 'smtp_host', 'smtp_port', 'smtp_encryption', 'smtp_user', 'smtp_from', 'dsgvo_retention_days', 'dsgvo_mode'] as $sk) {
                 if (array_key_exists($sk, $s)) {
                     set_setting($sk, (string) $s[$sk]);
                 }
@@ -2323,26 +2609,143 @@ if ($method === 'POST') {
 
         $curSite = is_array($input['site'] ?? null) ? $input['site'] : cms_read_json('data/site.json');
         $curLayout = is_array($input['layout'] ?? null) ? $input['layout'] : cms_read_json('data/layout.json');
-        $curPagesDe = is_array($input['pagesDe'] ?? null) ? $input['pagesDe'] : cms_read_json('data/de/pages.json');
-        $curPagesEn = is_array($input['pagesEn'] ?? null) ? $input['pagesEn'] : cms_read_json('data/en/pages.json');
         $curProjDe = is_array($input['projectsDe'] ?? null) ? $input['projectsDe'] : cms_read_json('data/de/projects.json');
         $curProjEn = is_array($input['projectsEn'] ?? null) ? $input['projectsEn'] : cms_read_json('data/en/projects.json');
-        $curJournal = is_array($input['journal'] ?? null) ? $input['journal'] : cms_load_journal_posts();
-
-        $geminiStats = gs_gemini_enrich_workspace($root, $curSite, $curLayout, $curPagesDe, $curPagesEn, $curProjDe, $curProjEn, $curJournal);
-        if (!empty($geminiStats['generated']) || !empty($geminiStats['cached'])) {
-            cms_write_json('data/de/projects.json', $curProjDe);
-            cms_write_json('data/en/projects.json', $curProjEn);
-        }
 
         $buildResult = null;
         if (isset($input['journal']) && is_array($input['journal'])) {
             $buildResult = cms_save_journal_posts($input['journal']);
         }
+        $curJournal = cms_load_journal_posts();
 
         $sitemapOk = cms_generate_sitemap();
         $llmsOk = gs_generate_llms_txt($root, $curSite, $curLayout, $curProjDe, $curJournal);
+        cms_safe_log_audit(current_user(), 'save_all', 'Inhalte & Konfiguration gespeichert');
 
+        $needsBg = (trim(get_setting('gemini_api_key', '')) !== '') || gs_cloud_configured();
+        cms_json([
+            'ok'             => true,
+            'savedAt'        => date('H:i:s'),
+            'needsBgEnrich'  => $needsBg,
+            'build'          => $buildResult,
+            'sitemap'        => $sitemapOk,
+            'llmsTxt'        => $llmsOk,
+            'seoGeo'         => cms_read_json('data/seo-geo.json'),
+            'journal'        => $curJournal,
+            'projectsEn'     => $curProjEn,
+            'mediaMeta'      => cms_load_media_meta(),
+            'submissions'    => cms_load_submissions(),
+            'unusedImages'   => cms_find_unused_images(),
+            'systemSettings' => is_admin() ? cms_load_system_settings() : [],
+            'snapshots'      => is_admin() ? cms_list_snapshots() : [],
+            'auditLog'       => is_admin() ? cms_safe_get_audit_log(60) : [],
+            'errorLogs'      => is_admin() ? gs_get_error_logs(100) : [],
+        ]);
+    }
+
+    if ($action === 'run_bg_enrich') {
+        ignore_user_abort(true);
+        @set_time_limit(90);
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            session_write_close();
+        }
+
+        $curSite = cms_read_json('data/site.json');
+        $curLayout = cms_read_json('data/layout.json');
+        $curPagesDe = cms_read_json('data/de/pages.json');
+        $curPagesEn = cms_read_json('data/en/pages.json');
+        $curProjDe = cms_read_json('data/de/projects.json');
+        $curProjEn = cms_read_json('data/en/projects.json');
+        $curJournal = cms_load_journal_posts();
+
+        // 1. Journal Excerpt & Kategorie (nur wenn leer)
+        if (trim(get_setting('gemini_api_key', '')) !== '') {
+            $jBudget = 2;
+            $jChanged = false;
+            foreach ($curJournal as &$jPost) {
+                if ($jBudget <= 0 || !is_array($jPost) || ($jPost['status'] ?? 'published') === 'draft') {
+                    continue;
+                }
+                $needEx = trim((string) ($jPost['excerpt'] ?? '')) === '';
+                $needCat = trim((string) ($jPost['category'] ?? '')) === '';
+                if (($needEx || $needCat) && trim((string) ($jPost['content'] ?? '')) !== '') {
+                    $filled = gs_gemini_journal_fill((string) ($jPost['title'] ?? ''), (string) $jPost['content'], (($jPost['lang'] ?? 'de') === 'en' ? 'en' : 'de'));
+                    if ($filled) {
+                        if ($needEx && !empty($filled['excerpt'])) {
+                            $jPost['excerpt'] = $filled['excerpt'];
+                        }
+                        if ($needCat && !empty($filled['category'])) {
+                            $jPost['category'] = $filled['category'];
+                        }
+                        $jChanged = true;
+                        $jBudget--;
+                    }
+                }
+            }
+            unset($jPost);
+            if ($jChanged) {
+                cms_save_journal_posts($curJournal);
+                $curJournal = cms_load_journal_posts();
+            }
+
+            // 2. Fehlende/leere EN-Projekte aus DE übertragen
+            if (!empty($curProjDe['items']) && is_array($curProjDe['items'])) {
+                if (!isset($curProjEn['items']) || !is_array($curProjEn['items'])) {
+                    $curProjEn['items'] = [];
+                }
+                $enBySlug = [];
+                foreach ($curProjEn['items'] as $idx => $ep) {
+                    if (!empty($ep['slug'])) {
+                        $enBySlug[(string) $ep['slug']] = $idx;
+                    }
+                }
+                $trBudget = 2;
+                $enChanged = false;
+                foreach ($curProjDe['items'] as $dp) {
+                    if ($trBudget <= 0 || empty($dp['slug'])) {
+                        continue;
+                    }
+                    $slug = (string) $dp['slug'];
+                    $hasIdx = $enBySlug[$slug] ?? null;
+                    $needTr = ($hasIdx === null) || (trim((string) ($curProjEn['items'][$hasIdx]['summary'] ?? '')) === '');
+                    if ($needTr) {
+                        $tr = gs_gemini_translate_project($dp);
+                        if ($tr) {
+                            if ($hasIdx === null) {
+                                $clone = $dp;
+                                $clone['title'] = $tr['title'];
+                                $clone['tagline'] = $tr['tagline'];
+                                $clone['summary'] = $tr['summary'];
+                                $curProjEn['items'][] = $clone;
+                            } else {
+                                if (trim((string) ($curProjEn['items'][$hasIdx]['title'] ?? '')) === '') {
+                                    $curProjEn['items'][$hasIdx]['title'] = $tr['title'];
+                                }
+                                if (trim((string) ($curProjEn['items'][$hasIdx]['tagline'] ?? '')) === '') {
+                                    $curProjEn['items'][$hasIdx]['tagline'] = $tr['tagline'];
+                                }
+                                $curProjEn['items'][$hasIdx]['summary'] = $tr['summary'];
+                            }
+                            $enChanged = true;
+                            $trBudget--;
+                        }
+                    }
+                }
+                if ($enChanged) {
+                    cms_write_json('data/en/projects.json', $curProjEn);
+                }
+            }
+        }
+
+        // 3. Gemini Auto-SEO & GEO + /llms.txt
+        $geminiStats = gs_gemini_enrich_workspace($root, $curSite, $curLayout, $curPagesDe, $curPagesEn, $curProjDe, $curProjEn, $curJournal);
+        if (!empty($geminiStats['generated']) || !empty($geminiStats['cached'])) {
+            cms_write_json('data/de/projects.json', $curProjDe);
+            cms_write_json('data/en/projects.json', $curProjEn);
+        }
+        $llmsOk = gs_generate_llms_txt($root, $curSite, $curLayout, $curProjDe, $curJournal);
+
+        // 4. Cloud Core (Suchindex, OG-Images, tägliches Backup)
         $cloudStats = ['configured' => gs_cloud_configured(), 'indexed' => 0, 'ogGenerated' => 0, 'backup' => false];
         if (gs_cloud_configured()) {
             foreach ($curJournal as $post) {
@@ -2358,7 +2761,6 @@ if ($method === 'POST') {
                     $cloudStats['indexed']++;
                 }
             }
-
             $seoGeo = cms_read_json('data/seo-geo.json');
             if (is_array($seoGeo) && !empty($seoGeo)) {
                 $ogDir = $root . '/assets/images/og';
@@ -2400,7 +2802,6 @@ if ($method === 'POST') {
                     cms_write_json('data/seo-geo.json', $seoGeo);
                 }
             }
-
             $today = date('Y-m-d');
             if (get_setting('gs_cloud_last_backup_date', '') !== $today) {
                 $bkpRes = gs_cloud_call('/v1/backup/put', [
@@ -2423,23 +2824,62 @@ if ($method === 'POST') {
             }
         }
 
-        cms_safe_log_audit(current_user(), 'save_all', 'Inhalte & Konfiguration gespeichert');
+        // 5. Bestands-Nachholung: Alt-Texte & Postfach-Triage
+        if (trim(get_setting('gemini_api_key', '')) !== '') {
+            $mediaMeta = cms_load_media_meta();
+            $imgBudget = 3;
+            $metaChanged = false;
+            foreach (cms_list_images() as $imgItem) {
+                if ($imgBudget <= 0 || ($imgItem['type'] ?? '') !== 'image') {
+                    continue;
+                }
+                $relUrl = (string) ($imgItem['url'] ?? '');
+                if ($relUrl === '' || !empty($mediaMeta[$relUrl]['alt'])) {
+                    continue;
+                }
+                $genAlt = gs_gemini_image_alt($root . $relUrl, 'de');
+                if ($genAlt !== null && $genAlt !== '') {
+                    $curEntry = is_array($mediaMeta[$relUrl] ?? null) ? $mediaMeta[$relUrl] : [];
+                    $curEntry['alt'] = $genAlt;
+                    $curEntry['updatedAt'] = date('c');
+                    $mediaMeta[$relUrl] = $curEntry;
+                    $metaChanged = true;
+                    $imgBudget--;
+                }
+            }
+            if ($metaChanged) {
+                cms_write_json('data/media-meta.json', $mediaMeta);
+            }
+
+            $subBudget = 3;
+            foreach (cms_load_submissions() as $subRow) {
+                if ($subBudget <= 0) {
+                    break;
+                }
+                $f = is_array($subRow['fields'] ?? null) ? $subRow['fields'] : [];
+                if (!empty($f['_ai_tag']) || ($subRow['name'] ?? '') === '[Anonymisiert]') {
+                    continue;
+                }
+                $aiTag = gs_gemini_triage_submission((string) ($subRow['form_key'] ?? 'contact'), $f);
+                if ($aiTag !== null && $aiTag !== '') {
+                    $f['_ai_tag'] = $aiTag;
+                    $pdo->prepare('UPDATE submissions SET data_json = :dj WHERE id = :id')
+                        ->execute([':dj' => json_encode($f, JSON_UNESCAPED_UNICODE), ':id' => (int) $subRow['id']]);
+                    $subBudget--;
+                }
+            }
+        }
 
         cms_json([
-            'ok'             => true,
-            'savedAt'        => date('H:i:s'),
-            'build'          => $buildResult,
-            'sitemap'        => $sitemapOk,
-            'llmsTxt'        => $llmsOk,
-            'geminiSeo'      => $geminiStats,
-            'cloudCore'      => $cloudStats,
-            'seoGeo'         => cms_read_json('data/seo-geo.json'),
-            'journal'        => cms_load_journal_posts(),
-            'unusedImages'   => cms_find_unused_images(),
-            'systemSettings' => is_admin() ? cms_load_system_settings() : [],
-            'snapshots'      => is_admin() ? cms_list_snapshots() : [],
-            'auditLog'       => is_admin() ? cms_safe_get_audit_log(60) : [],
-            'errorLogs'      => is_admin() ? gs_get_error_logs(100) : [],
+            'ok'           => true,
+            'geminiSeo'    => $geminiStats,
+            'cloudCore'    => $cloudStats,
+            'llmsTxt'      => $llmsOk,
+            'seoGeo'       => cms_read_json('data/seo-geo.json'),
+            'journal'      => cms_load_journal_posts(),
+            'projectsEn'   => $curProjEn,
+            'mediaMeta'    => cms_load_media_meta(),
+            'submissions'  => cms_load_submissions(),
         ]);
     }
 
@@ -2600,6 +3040,8 @@ if ($method === 'POST') {
             'smtp_user',
             'smtp_pass',
             'smtp_from',
+            'dsgvo_retention_days',
+            'dsgvo_mode',
             'oidc_enabled',
             'oidc_issuer',
             'oidc_client_id',
@@ -2702,14 +3144,206 @@ if ($method === 'POST') {
             cms_json(['ok' => false, 'error' => 'Datei wurde nicht gefunden.'], 404);
         }
 
-        if (!@unlink($target)) {
-            cms_json(['ok' => false, 'error' => 'Datei konnte nicht gelöscht werden.'], 500);
+        $trashDir = cms_media_trash_dir();
+        $trashId = bin2hex(random_bytes(8));
+        $trashFile = $trashId . '_' . basename($target);
+        if (!@rename($target, $trashDir . '/' . $trashFile)) {
+            cms_json(['ok' => false, 'error' => 'Datei konnte nicht in den Papierkorb verschoben werden.'], 500);
         }
+        // Responsive Varianten mit entfernen
+        $dirPath = dirname($target);
+        $baseNoExt = pathinfo($target, PATHINFO_FILENAME);
+        foreach (['-400w.webp', '-800w.webp', '-1600w.webp', '-poster.jpg'] as $suf) {
+            $varFile = $dirPath . '/' . $baseNoExt . $suf;
+            if (is_file($varFile)) {
+                @unlink($varFile);
+            }
+        }
+
+        $trashItems = cms_list_media_trash();
+        $u = current_user();
+        $trashItems[] = [
+            'id'        => $trashId,
+            'name'      => basename($target),
+            'url'       => $relUrl,
+            'trashFile' => $trashFile,
+            'trashedAt' => date('c'),
+            'trashedBy' => (string) ($u['name'] ?? 'Team'),
+            'expiresTs' => time() + (30 * 86400),
+        ];
+        file_put_contents($trashDir . '/.ht_trash.json', json_encode($trashItems, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), LOCK_EX);
+        cms_safe_log_audit($u, 'trash_media', $relUrl);
 
         cms_json([
             'ok'           => true,
             'images'       => cms_list_images(),
+            'mediaTrash'   => cms_list_media_trash(),
             'unusedImages' => cms_find_unused_images(),
+        ]);
+    }
+
+    if ($action === 'restore_media') {
+        $id = preg_replace('/[^a-f0-9]/i', '', (string) ($input['id'] ?? ''));
+        $trashDir = cms_media_trash_dir();
+        $items = cms_list_media_trash();
+        $restoredUrl = '';
+        $next = [];
+        foreach ($items as $it) {
+            if (($it['id'] ?? '') === $id && $restoredUrl === '') {
+                $src = $trashDir . '/' . basename((string) ($it['trashFile'] ?? ''));
+                $relUrl = (string) ($it['url'] ?? '');
+                if ($relUrl !== '' && !str_contains($relUrl, '..') && is_file($src)) {
+                    $dest = $root . $relUrl;
+                    if (!is_dir(dirname($dest))) {
+                        mkdir(dirname($dest), 0755, true);
+                    }
+                    if (@rename($src, $dest)) {
+                        $restoredUrl = $relUrl;
+                        continue;
+                    }
+                }
+            }
+            $next[] = $it;
+        }
+        if ($restoredUrl === '') {
+            cms_json(['ok' => false, 'error' => 'Datei im Papierkorb nicht gefunden.'], 404);
+        }
+        file_put_contents($trashDir . '/.ht_trash.json', json_encode($next, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), LOCK_EX);
+        cms_safe_log_audit(current_user(), 'restore_media', $restoredUrl);
+        cms_json([
+            'ok'           => true,
+            'images'       => cms_list_images(),
+            'mediaTrash'   => cms_list_media_trash(),
+            'unusedImages' => cms_find_unused_images(),
+        ]);
+    }
+
+    if ($action === 'purge_media') {
+        $id = preg_replace('/[^a-f0-9]/i', '', (string) ($input['id'] ?? ''));
+        $trashDir = cms_media_trash_dir();
+        $items = cms_list_media_trash();
+        $next = [];
+        foreach ($items as $it) {
+            if ($id === 'all' || ($it['id'] ?? '') === $id) {
+                $src = $trashDir . '/' . basename((string) ($it['trashFile'] ?? ''));
+                if (is_file($src)) {
+                    @unlink($src);
+                }
+                continue;
+            }
+            $next[] = $it;
+        }
+        file_put_contents($trashDir . '/.ht_trash.json', json_encode($next, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), LOCK_EX);
+        cms_json([
+            'ok'         => true,
+            'mediaTrash' => cms_list_media_trash(),
+        ]);
+    }
+
+    if ($action === 'dsgvo_anonymize') {
+        $id = (int) ($input['id'] ?? 0);
+        if ($id <= 0) {
+            cms_json(['ok' => false, 'error' => 'Ungültige ID.'], 400);
+        }
+        $pdo->prepare(
+            "UPDATE submissions
+             SET name = '[Anonymisiert]', email = '', subject = '[DSGVO anonymisiert]', data_json = '{\"hinweis\":\"Manuell nach DSGVO anonymisiert\"}'
+             WHERE id = :id"
+        )->execute([':id' => $id]);
+        cms_safe_log_audit(current_user(), 'dsgvo_anonymize', 'Einsendung #' . $id . ' anonymisiert');
+        cms_json(['ok' => true, 'submissions' => cms_load_submissions()]);
+    }
+
+    if ($action === 'setup_totp') {
+        $cur = current_user();
+        if (($cur['auth_provider'] ?? 'local') !== 'local') {
+            cms_json(['ok' => false, 'error' => '2FA ist für lokale Accounts gedacht (Authentik regelt 2FA zentral).'], 400);
+        }
+        $secret = gs_totp_secret(20);
+        $_SESSION['pending_totp_secret'] = $secret;
+        cms_json([
+            'ok'     => true,
+            'secret' => $secret,
+            'uri'    => gs_totp_uri((string) ($cur['email'] ?? 'admin'), $secret),
+        ]);
+    }
+
+    if ($action === 'verify_enable_totp') {
+        $cur = current_user();
+        $pending = (string) ($_SESSION['pending_totp_secret'] ?? '');
+        $code = trim((string) ($input['code'] ?? ''));
+        if ($pending === '' || !gs_totp_verify($pending, $code, 1)) {
+            cms_json(['ok' => false, 'error' => 'Der 6-stellige Code stimmt nicht.'], 422);
+        }
+        $pdo->prepare('UPDATE users SET totp_secret = :sec, totp_enabled = 1 WHERE id = :id')
+            ->execute([':sec' => $pending, ':id' => (int) ($cur['id'] ?? 0)]);
+        unset($_SESSION['pending_totp_secret']);
+        cms_safe_log_audit($cur, 'enable_totp', '2FA (Authenticator-App) aktiviert');
+        cms_json(['ok' => true, 'totpEnabled' => true]);
+    }
+
+    if ($action === 'disable_totp') {
+        $cur = current_user();
+        $pw = (string) ($input['password'] ?? '');
+        $st = $pdo->prepare('SELECT password_hash FROM users WHERE id = :id LIMIT 1');
+        $st->execute([':id' => (int) ($cur['id'] ?? 0)]);
+        $hash = (string) $st->fetchColumn();
+        if ($hash === '' || !password_verify($pw, $hash)) {
+            cms_json(['ok' => false, 'error' => 'Passwort ist falsch.'], 403);
+        }
+        $pdo->prepare('UPDATE users SET totp_secret = "", totp_enabled = 0 WHERE id = :id')
+            ->execute([':id' => (int) ($cur['id'] ?? 0)]);
+        cms_safe_log_audit($cur, 'disable_totp', '2FA deaktiviert');
+        cms_json(['ok' => true, 'totpEnabled' => false]);
+    }
+
+    if ($action === 'revoke_session') {
+        $cur = current_user();
+        $target = (string) ($input['id'] ?? '');
+        $curSid = session_id();
+        $now = date('c');
+        if ($target === 'others') {
+            $pdo->prepare('UPDATE user_sessions SET revoked_at = :now WHERE user_id = :uid AND session_id != :sid AND revoked_at IS NULL')
+                ->execute([':now' => $now, ':uid' => (int) ($cur['id'] ?? 0), ':sid' => $curSid]);
+            cms_safe_log_audit($cur, 'revoke_sessions', 'Alle anderen Geräte abgemeldet');
+        } else {
+            $sidId = (int) $target;
+            if (is_admin()) {
+                $pdo->prepare('UPDATE user_sessions SET revoked_at = :now WHERE id = :id')
+                    ->execute([':now' => $now, ':id' => $sidId]);
+            } else {
+                $pdo->prepare('UPDATE user_sessions SET revoked_at = :now WHERE id = :id AND user_id = :uid')
+                    ->execute([':now' => $now, ':id' => $sidId, ':uid' => (int) ($cur['id'] ?? 0)]);
+            }
+        }
+        cms_json(['ok' => true, 'activeSessions' => cms_load_active_sessions($cur)]);
+    }
+
+    if ($action === 'save_media_meta') {
+        $relUrl = trim((string) ($input['url'] ?? ''));
+        if ($relUrl === '' || str_contains($relUrl, '..')) {
+            cms_json(['ok' => false, 'error' => 'Ungültige Medien-URL.'], 400);
+        }
+        $meta = cms_load_media_meta();
+        $author = trim((string) ($input['author'] ?? ''));
+        $license = trim((string) ($input['license'] ?? ''));
+        $expiresAt = trim((string) ($input['expiresAt'] ?? ''));
+        $alt = trim((string) ($input['alt'] ?? ''));
+        if ($author === '' && $license === '' && $expiresAt === '' && $alt === '') {
+            unset($meta[$relUrl]);
+        } else {
+            $meta[$relUrl] = [
+                'alt'       => $alt,
+                'author'    => $author,
+                'license'   => $license,
+                'expiresAt' => $expiresAt,
+                'updatedAt' => date('c'),
+            ];
+        }
+        cms_write_json('data/media-meta.json', $meta);
+        cms_json([
+            'ok'        => true,
+            'mediaMeta' => $meta,
         ]);
     }
 

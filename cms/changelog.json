@@ -1,6 +1,23 @@
 {
-  "latestId": "1.6.0",
+  "latestId": "1.7.0",
   "releases": [
+    {
+      "id": "1.7.0",
+      "version": "1.7",
+      "type": "update",
+      "title": "Gamet Studios CMSS v1.7 — Enterprise Asset Management, DSGVO, 2FA & Remote-Updates",
+      "date": "2026-12-05",
+      "changes": [
+        "Enterprise Asset Management über Cloud Core: Automatische Responsive-WebP-Varianten (400w, 800w, 1600w via cwebp) sowie serverseitige Video-Komprimierung & Poster-Generierung via ffmpeg.",
+        "Medien-Papierkorb (30 Tage): Gelöschte Bilder und Videos landen zuerst 30 Tage im geschützten Papierkorb und können per 1 Klick wiederhergestellt oder endgültig entfernt werden.",
+        "Copyright- & Lizenz-Verwaltung pro Medium: Rechteinhaber, Lizenztyp und Ablaufdatum direkt im Medien-Manager pflegen — inkl. automatischer Ablaufwarnungen.",
+        "Stille Gemini-Helfer im Hintergrund (ohne Kreativitätsverlust): Automatische Bild-Alt-Texte beim Upload, Journal-Teaser & Kategorien nur wenn leer, leiser DE→EN Projekt-Sync für fehlende Übersetzungen und automatische Postfach-Triage-Labels.",
+        "DSGVO-Automatik im Postfach: Konfigurierbare Aufbewahrungsfrist (30/90/180/365 Tage) mit automatischer Anonymisierung oder Löschung, 1-Klick DSGVO-Datenauskunft (Art. 15 PDF) sowie manuelle Anonymisierung.",
+        "2FA (Authenticator-App / RFC 6238 TOTP) & Aktive Sessions: Lokale Accounts mit Authenticator-App schützen + eingeloggte Geräte im System-Tab einsehen und einzeln oder per „Alle anderen abmelden“ beenden.",
+        "Signiertes Remote-Core-Update über die Masterseite: RSA-2048-signierte & AES-256-verschlüsselte Core-Update-ZIPs direkt im Dashboard & wegklickbaren Update-Banner installieren (manuelles ZIP-Update bleibt als Fallback erhalten).",
+        "Verbesserter Control Hub (/control/): Studio-Design mit KPI-Karten, Live-Suche, Filtern, Notizen, Offline-Erkennung für reine WARP-Engine-Apps und Alle-Anpingen."
+      ]
+    },
     {
       "id": "1.6.0",
       "version": "1.6",

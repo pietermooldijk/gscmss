@@ -1497,11 +1497,15 @@ function gs_cloud_call(string $path, array $payload = [], int $timeout = 8): arr
         $headers['X-GS-Compute-Key'] = $secret;
     }
 
-    return gs_http('POST', $baseUrl . '/' . ltrim($path, '/'), [
+    $res = gs_http('POST', $baseUrl . '/' . ltrim($path, '/'), [
         'headers' => $headers,
         'json'    => $payload,
         'timeout' => $timeout,
     ]);
+    if (empty($res['ok'])) {
+        gs_log_error('cloud-core', $path . ' fehlgeschlagen: ' . ($res['error'] ?: ('HTTP ' . ($res['status'] ?? 0))));
+    }
+    return $res;
 }
 
 function gs_log_error(string $source, string $message, array $ctx = [], string $level = 'error'): void
@@ -1537,4 +1541,854 @@ function gs_get_error_logs(int $limit = 100): array
     } catch (Throwable) {
         return [];
     }
+}
+
+// ============================================================================
+// 12. TOTP 2FA (RFC 6238 — kompatibel mit Google/Apple Authenticator, 1Password)
+// ============================================================================
+
+function gs_totp_secret(int $bytes = 20): string
+{
+    $alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+    $raw = random_bytes(max(10, $bytes));
+    $out = '';
+    $buf = 0;
+    $bits = 0;
+    for ($i = 0; $i < strlen($raw); $i++) {
+        $buf = ($buf << 8) | ord($raw[$i]);
+        $bits += 8;
+        while ($bits >= 5) {
+            $bits -= 5;
+            $out .= $alphabet[($buf >> $bits) & 31];
+        }
+    }
+    if ($bits > 0) {
+        $out .= $alphabet[($buf << (5 - $bits)) & 31];
+    }
+    return $out;
+}
+
+function gs_base32_decode(string $b32): string
+{
+    $alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+    $clean = strtoupper(preg_replace('/[^A-Z2-7]/i', '', $b32));
+    $buf = 0;
+    $bits = 0;
+    $out = '';
+    for ($i = 0; $i < strlen($clean); $i++) {
+        $pos = strpos($alphabet, $clean[$i]);
+        if ($pos === false) {
+            continue;
+        }
+        $buf = ($buf << 5) | $pos;
+        $bits += 5;
+        if ($bits >= 8) {
+            $bits -= 8;
+            $out .= chr(($buf >> $bits) & 255);
+        }
+    }
+    return $out;
+}
+
+function gs_totp_code(string $base32Secret, int $slice): string
+{
+    $key = gs_base32_decode($base32Secret);
+    if ($key === '') {
+        return '';
+    }
+    $timeBytes = pack('N*', 0) . pack('N*', $slice);
+    $hash = hash_hmac('sha1', $timeBytes, $key, true);
+    $offset = ord($hash[19]) & 0x0F;
+    $val = ((ord($hash[$offset]) & 0x7F) << 24)
+         | ((ord($hash[$offset + 1]) & 0xFF) << 16)
+         | ((ord($hash[$offset + 2]) & 0xFF) << 8)
+         | (ord($hash[$offset + 3]) & 0xFF);
+    return str_pad((string) ($val % 1000000), 6, '0', STR_PAD_LEFT);
+}
+
+function gs_totp_verify(string $base32Secret, string $code, int $window = 1): bool
+{
+    $clean = preg_replace('/\D/', '', $code);
+    if (strlen($clean) !== 6 || $base32Secret === '') {
+        return false;
+    }
+    $nowSlice = (int) floor(time() / 30);
+    for ($i = -$window; $i <= $window; $i++) {
+        $expected = gs_totp_code($base32Secret, $nowSlice + $i);
+        if ($expected !== '' && hash_equals($expected, $clean)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function gs_totp_uri(string $email, string $secret, string $issuer = 'Gamet Studios CMSS'): string
+{
+    $label = rawurlencode($issuer . ':' . $email);
+    return 'otpauth://totp/' . $label . '?secret=' . rawurlencode($secret) . '&issuer=' . rawurlencode($issuer) . '&digits=6&period=30';
+}
+
+// ============================================================================
+// 13. Nativer A4 PDF-1.4 Generator (Fallback ohne Cloud Core)
+// ============================================================================
+
+function gs_pdf_winansi_escape(string $s): string
+{
+    $converted = function_exists('iconv') ? @iconv('UTF-8', 'Windows-1252//TRANSLIT//IGNORE', $s) : false;
+    if (!is_string($converted) || $converted === '') {
+        $converted = preg_replace('/[^\x20-\x7E]/', ' ', $s) ?? '';
+    }
+    $out = '';
+    $len = strlen($converted);
+    for ($i = 0; $i < $len; $i++) {
+        $ch = $converted[$i];
+        $ord = ord($ch);
+        if ($ch === '(' || $ch === ')' || $ch === '\\') {
+            $out .= '\\' . $ch;
+        } elseif ($ord >= 32) {
+            $out .= $ch;
+        } elseif ($ch === "\t") {
+            $out .= '  ';
+        }
+    }
+    return $out;
+}
+
+function gs_build_a4_pdf(string $title, array $lines): string
+{
+    $wrapped = [];
+    foreach ($lines as $raw) {
+        foreach (explode("\n", str_replace(["\r\n", "\r"], "\n", (string) $raw)) as $seg) {
+            $chunks = mb_str_split($seg, 88, 'UTF-8');
+            if (empty($chunks)) {
+                $wrapped[] = '';
+            } else {
+                foreach ($chunks as $c) {
+                    $wrapped[] = $c;
+                }
+            }
+        }
+    }
+
+    $pagesLines = array_chunk($wrapped, 48);
+    if (empty($pagesLines)) {
+        $pagesLines = [['']];
+    }
+
+    // Objekte: 1=Catalog, 2=Pages, 3=Font, danach pro Seite (Page + Content)
+    $objs = [];
+    $objs[1] = "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n";
+    $objs[3] = "3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n";
+
+    $pageIds = [];
+    $nextId = 4;
+    foreach ($pagesLines as $pIdx => $pLines) {
+        $pageId = $nextId++;
+        $contId = $nextId++;
+        $pageIds[] = $pageId;
+
+        $stream = "BT\n";
+        if ($pIdx === 0) {
+            $stream .= "/F1 15 Tf\n48 790 Td\n(" . gs_pdf_winansi_escape($title) . ") Tj\n";
+            $stream .= "/F1 10 Tf\n0 -24 Td\n";
+        } else {
+            $stream .= "/F1 10 Tf\n48 790 Td\n";
+        }
+        foreach ($pLines as $ln) {
+            $stream .= "(" . gs_pdf_winansi_escape($ln) . ") Tj\n0 -14 Td\n";
+        }
+        $stream .= "ET\n";
+
+        $objs[$pageId] = "{$pageId} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> >> /Contents {$contId} 0 R >>\nendobj\n";
+        $objs[$contId] = "{$contId} 0 obj\n<< /Length " . strlen($stream) . " >>\nstream\n{$stream}endstream\nendobj\n";
+    }
+
+    $kids = implode(' ', array_map(static fn (int $id): string => $id . ' 0 R', $pageIds));
+    $objs[2] = "2 0 obj\n<< /Type /Pages /Kids [{$kids}] /Count " . count($pageIds) . " >>\nendobj\n";
+    ksort($objs);
+
+    $pdf = "%PDF-1.4\n";
+    $offsets = [];
+    foreach ($objs as $id => $body) {
+        $offsets[$id] = strlen($pdf);
+        $pdf .= $body;
+    }
+    $xrefPos = strlen($pdf);
+    $total = count($objs) + 1;
+    $pdf .= "xref\n0 {$total}\n0000000000 65535 f \n";
+    foreach ($offsets as $off) {
+        $pdf .= sprintf("%010d 00000 n \n", $off);
+    }
+    $pdf .= "trailer\n<< /Size {$total} /Root 1 0 R >>\nstartxref\n{$xrefPos}\n%%EOF\n";
+    return $pdf;
+}
+
+// ============================================================================
+// 14. WARP Engine Fehlerseiten & 404-Handler (umgeht Standard-Hoster-404)
+// ============================================================================
+
+function gs_detect_request_path(?string $requestedPath = null): string
+{
+    $raw = $requestedPath;
+    if ($raw === null || $raw === '') {
+        $raw = (string) ($_SERVER['REDIRECT_URL'] ?? $_SERVER['REQUEST_URI'] ?? '/');
+    }
+    $parsed = parse_url($raw, PHP_URL_PATH);
+    $path = is_string($parsed) && $parsed !== '' ? rawurldecode($parsed) : '/';
+    if ($path === '' || $path[0] !== '/') {
+        $path = '/' . ltrim($path, '/');
+    }
+    // Verhindern, dass interne Rewrite-Ziele als angefragter Pfad angezeigt werden
+    if (preg_match('#^/api/app\.php$#i', $path) && !empty($_SERVER['REQUEST_URI'])) {
+        $orig = parse_url((string) $_SERVER['REQUEST_URI'], PHP_URL_PATH);
+        if (is_string($orig) && $orig !== '' && !preg_match('#^/api/app\.php$#i', $orig)) {
+            $path = rawurldecode($orig);
+        }
+    }
+    return $path;
+}
+
+function gs_detect_lang(string $path): string
+{
+    if (preg_match('#^/en(?:/|$)#i', $path)) {
+        return 'en';
+    }
+    if (preg_match('#^/de(?:/|$)#i', $path)) {
+        return 'de';
+    }
+    $acceptLang = strtolower((string) ($_SERVER['HTTP_ACCEPT_LANGUAGE'] ?? ''));
+    if ($acceptLang !== '') {
+        $dePos = strpos($acceptLang, 'de');
+        $enPos = strpos($acceptLang, 'en');
+        if ($enPos !== false && ($dePos === false || $enPos < $dePos)) {
+            return 'en';
+        }
+    }
+    return 'de';
+}
+
+function gs_load_site_meta_safe(): array
+{
+    $siteFile = dirname(__DIR__) . '/data/site.json';
+    if (!is_file($siteFile)) {
+        return [];
+    }
+    $raw = @file_get_contents($siteFile);
+    if (!is_string($raw) || $raw === '') {
+        return [];
+    }
+    $decoded = json_decode($raw, true);
+    return is_array($decoded) ? $decoded : [];
+}
+
+function gs_check_site_redirects(string $path): void
+{
+    $site = gs_load_site_meta_safe();
+    $redirects = $site['redirects'] ?? null;
+    if (!is_array($redirects) || $redirects === []) {
+        return;
+    }
+    $normHere = rtrim($path, '/') ?: '/';
+    foreach ($redirects as $rule) {
+        if (!is_array($rule)) {
+            continue;
+        }
+        $from = rtrim(trim((string) ($rule['from'] ?? '')), '/') ?: '/';
+        $to = trim((string) ($rule['to'] ?? ''));
+        if ($from === $normHere && $to !== '' && $to !== $normHere && !preg_match('/[\r\n]/', $to)) {
+            $code = ((int) ($rule['status'] ?? 301)) === 302 ? 302 : 301;
+            http_response_code($code);
+            header('Location: ' . $to, true, $code);
+            header('X-Warp-Engine: ' . GS_ENGINE_CODENAME . '/' . GS_ENGINE_VERSION);
+            exit;
+        }
+    }
+}
+
+function gs_render_404(?string $requestedPath = null, array $opts = []): string
+{
+    $path = gs_detect_request_path($requestedPath);
+    $lang = in_array($opts['lang'] ?? '', ['de', 'en'], true) ? (string) $opts['lang'] : gs_detect_lang($path);
+    $root = dirname(__DIR__);
+    $site = gs_load_site_meta_safe();
+
+    $brandName = trim((string) ($site['brand']['name'] ?? 'Gamet Studios')) ?: 'Gamet Studios';
+    $favicon = is_file($root . '/assets/icons/favicon.png') ? '/assets/icons/favicon.png' : '';
+    $hasCmssUi = is_file($root . '/assets/css/components.css') && is_file($root . '/assets/js/main.js');
+
+    // Intelligente Startseiten- & Kontakt-URL
+    $homeUrl = '/';
+    $contactUrl = '';
+    if ($lang === 'en' && is_dir($root . '/en')) {
+        $homeUrl = '/en/';
+        if (is_file($root . '/en/contact.html')) {
+            $contactUrl = '/en/contact';
+        }
+    } elseif (is_dir($root . '/de')) {
+        $homeUrl = '/de/';
+        if (is_file($root . '/de/kontakt.html')) {
+            $contactUrl = '/de/kontakt';
+        }
+    }
+
+    $variantsDe = [
+        [
+            'prefix'   => 'Hier ist ',
+            'accent'   => 'nichts.',
+            'subtitle' => 'Entweder du hast dich vertippt, oder wir haben diese Seite in einem unbeobachteten Moment gelöscht. Beides wäre irgendwie peinlich.',
+        ],
+        [
+            'prefix'   => 'Falsch ',
+            'accent'   => 'abgebogen.',
+            'subtitle' => 'Diesen Link gibt es nicht — nicht hier, nicht im Archiv, nicht mal in unserer Fantasie. Aber netter Versuch.',
+        ],
+        [
+            'prefix'   => 'Tja. ',
+            'accent'   => '404.',
+            'subtitle' => 'Wir haben überall nach dieser Seite gesucht. Unter dem Sofa, im Serverraum, im Papierkorb. Nix.',
+        ],
+        [
+            'prefix'   => 'Komplett ',
+            'accent'   => 'verfahren.',
+            'subtitle' => 'Diese Adresse führt direkt ins digitale Nichts. Immerhin ist es hier schön ruhig.',
+        ],
+        [
+            'prefix'   => 'Gibt es ',
+            'accent'   => 'nicht.',
+            'subtitle' => 'Keine Sorge, das Internet ist nicht kaputt — nur genau dieser eine Link.',
+        ],
+    ];
+
+    $variantsEn = [
+        [
+            'prefix'   => 'Nothing ',
+            'accent'   => 'here.',
+            'subtitle' => 'Either there is a typo in the URL, or we quietly deleted this page and hoped nobody would notice.',
+        ],
+        [
+            'prefix'   => 'Wrong ',
+            'accent'   => 'turn.',
+            'subtitle' => 'This link does not exist — not here, not in the archive, not even in our imagination. Nice try though.',
+        ],
+        [
+            'prefix'   => 'Well. ',
+            'accent'   => '404.',
+            'subtitle' => 'We looked everywhere for this page. Under the couch, in the server rack, in the trash. Gone.',
+        ],
+        [
+            'prefix'   => 'Dead ',
+            'accent'   => 'end.',
+            'subtitle' => 'This address leads straight into the digital void. On the bright side, it is pretty quiet here.',
+        ],
+        [
+            'prefix'   => 'Not ',
+            'accent'   => 'found.',
+            'subtitle' => 'Do not worry, the internet is not broken — just this one specific link.',
+        ],
+    ];
+
+    $pool = $lang === 'en' ? $variantsEn : $variantsDe;
+    $pick = $pool[abs(crc32($path)) % count($pool)];
+
+    $copy = $lang === 'en' ? [
+        'title'        => '404 — ' . $brandName,
+        'description'  => 'This page does not exist (anymore).',
+        'eyebrow'      => 'Error 404',
+        'prefix'       => $pick['prefix'],
+        'accentWord'   => $pick['accent'],
+        'subtitle'     => $pick['subtitle'],
+        'homeBtn'      => 'Back to start',
+        'secondaryBtn' => $contactUrl !== '' ? 'Write to us' : 'Go back',
+        'metaStatus'   => 'Status',
+        'metaPath'     => 'Path',
+        'metaEngine'   => 'Runtime',
+    ] : [
+        'title'        => '404 — ' . $brandName,
+        'description'  => 'Diese Seite existiert nicht (mehr).',
+        'eyebrow'      => 'Fehler 404',
+        'prefix'       => $pick['prefix'],
+        'accentWord'   => $pick['accent'],
+        'subtitle'     => $pick['subtitle'],
+        'homeBtn'      => 'Zur Startseite',
+        'secondaryBtn' => $contactUrl !== '' ? 'Schreib uns' : 'Zurück',
+        'metaStatus'   => 'Status',
+        'metaPath'     => 'Pfad',
+        'metaEngine'   => 'Runtime',
+    ];
+
+    $e = static fn (string $s): string => htmlspecialchars($s, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+
+    $safeTitle = $e($copy['title']);
+    $safeDesc = $e($copy['description']);
+    $safeBrand = $e($brandName);
+    $safePath = $e($path);
+    $safeHome = $e($homeUrl);
+    $faviconTag = $favicon !== '' ? '<link rel="icon" type="image/png" href="' . $e($favicon) . '" />' : '';
+    $homeJs = json_encode($homeUrl, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+
+    $secondaryCta = $contactUrl !== ''
+        ? '<a class="btn btn--ghost btn--lg" href="' . $e($contactUrl) . '">' . $e($copy['secondaryBtn']) . '</a>'
+        : '<button type="button" class="btn btn--ghost btn--lg" id="warp-404-back">' . $e($copy['secondaryBtn']) . '</button>';
+
+    $backScript = $contactUrl === ''
+        ? "<script>(function(){var b=document.getElementById('warp-404-back');if(!b)return;b.addEventListener('click',function(){if(window.history.length>1){window.history.back();}else{window.location.href={$homeJs};}});})();</script>"
+        : '';
+
+    // Variante A: Volle CMSS-Seite — nutzt das echte <gs-header>, <gs-footer> & echte Design-System
+    if ($hasCmssUi) {
+        return <<<HTML
+<!doctype html>
+<html lang="{$lang}" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>{$safeTitle}</title>
+  <meta name="description" content="{$safeDesc}" />
+  {$faviconTag}
+  <link rel="stylesheet" href="/assets/css/fonts.css" />
+  <link rel="stylesheet" href="/assets/css/tokens.css" />
+  <link rel="stylesheet" href="/assets/css/reset.css" />
+  <link rel="stylesheet" href="/assets/css/base.css" />
+  <link rel="stylesheet" href="/assets/css/utilities.css" />
+  <link rel="stylesheet" href="/assets/css/components.css" />
+  <style>
+    .warp-404-hero {
+      min-height: calc(100svh - 140px);
+      display: flex;
+      align-items: center;
+      text-align: left;
+      padding-block: clamp(4rem, 9vw, 7.5rem);
+    }
+    .warp-404-hero .gs-hero__inner {
+      max-width: var(--container-max);
+      justify-items: start;
+      text-align: left;
+    }
+    .warp-404-hero .eyebrow {
+      margin-bottom: var(--space-2);
+    }
+    .warp-404-hero .gs-hero__title {
+      text-align: left;
+      margin-bottom: var(--space-3);
+    }
+    .warp-404-hero .gs-hero__subtitle {
+      margin-inline: 0;
+      text-align: left;
+      max-width: 60ch;
+      margin-bottom: var(--space-5);
+    }
+    .warp-404-hero .gs-hero__cta-row {
+      justify-content: flex-start;
+    }
+    .warp-404-hero .gs-hero__meta {
+      justify-content: flex-start;
+      margin-top: var(--space-7);
+    }
+    .warp-404-hero .gs-hero__meta-item {
+      align-items: flex-start;
+      padding-left: 0;
+    }
+    .warp-404-meta-path {
+      max-width: min(44ch, 78vw);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+  </style>
+  <script type="module" src="/assets/js/main.js"></script>
+</head>
+<body>
+  <gs-header></gs-header>
+  <main id="main">
+    <section class="gs-hero warp-404-hero">
+      <div class="gs-hero__inner">
+        <div class="eyebrow">{$e($copy['eyebrow'])}</div>
+        <h1 class="gs-hero__title">{$e($copy['prefix'])}<span class="accent">{$e($copy['accentWord'])}</span></h1>
+        <p class="gs-hero__subtitle">{$e($copy['subtitle'])}</p>
+        <div class="gs-hero__cta-row">
+          <a class="btn btn--primary btn--lg" href="{$safeHome}">{$e($copy['homeBtn'])}</a>
+          {$secondaryCta}
+        </div>
+        <div class="gs-hero__meta" aria-label="404 Details">
+          <div class="gs-hero__meta-item">
+            <span class="gs-hero__meta-value">404</span>
+            <span class="gs-hero__meta-label">{$e($copy['metaStatus'])}</span>
+          </div>
+          <div class="gs-hero__meta-item">
+            <span class="gs-hero__meta-value warp-404-meta-path" title="{$safePath}">{$safePath}</span>
+            <span class="gs-hero__meta-label">{$e($copy['metaPath'])}</span>
+          </div>
+          <div class="gs-hero__meta-item">
+            <span class="gs-hero__meta-value">{$e(GS_ENGINE_CODENAME)}</span>
+            <span class="gs-hero__meta-label">{$e($copy['metaEngine'])}</span>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+  <gs-footer></gs-footer>
+  <gs-cookie-banner></gs-cookie-banner>
+  {$backScript}
+</body>
+</html>
+HTML;
+    }
+
+    // Variante B: Standalone WARP Engine (ohne CMSS-Komponenten) — derselbe linksbündige Editorial-Stil
+    $cssLinks = '';
+    foreach (['fonts.css', 'tokens.css', 'reset.css', 'base.css', 'utilities.css'] as $cssFile) {
+        if (is_file($root . '/assets/css/' . $cssFile)) {
+            $cssLinks .= '<link rel="stylesheet" href="/assets/css/' . $cssFile . '" />' . "\n  ";
+        }
+    }
+
+    return <<<HTML
+<!doctype html>
+<html lang="{$lang}" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>{$safeTitle}</title>
+  <meta name="description" content="{$safeDesc}" />
+  {$faviconTag}
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('gs-theme');
+        if (saved === 'light' || saved === 'dark') {
+          document.documentElement.setAttribute('data-theme', saved);
+        } else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) {
+          document.documentElement.setAttribute('data-theme', 'light');
+        }
+      } catch (e) {}
+      document.documentElement.classList.add('page-ready');
+    })();
+  </script>
+  {$cssLinks}<style>
+    :root {
+      --bg: #060607;
+      --bg-elev: #0e0e10;
+      --surface: #111113;
+      --surface-hover: #1b1b1f;
+      --fg: #f5f5f6;
+      --fg-muted: #a1a1aa;
+      --fg-subtle: #71717a;
+      --border: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.16);
+      --accent: #ba52ba;
+      --accent-hover: #9d479d;
+      --accent-fg: #ffffff;
+      --accent-rgb: 168, 77, 168;
+      --accent-2: 45, 205, 255;
+      --accent-gold: #e8b64a;
+      --accent-gold-rgb: 232, 182, 74;
+      --gradient-accent: linear-gradient(135deg, #b750b7 0%, #c96ac9 100%);
+      --font-sans: "Inter", "Montserrat", system-ui, -apple-system, sans-serif;
+      --font-display: "Montserrat", "Inter", system-ui, sans-serif;
+      --font-brand: "Parkinsans", "Montserrat", "Inter", system-ui, sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", monospace;
+    }
+    :root[data-theme="light"] {
+      --bg: #fafaf9;
+      --bg-elev: #ffffff;
+      --surface: #ffffff;
+      --surface-hover: #f4f4f3;
+      --fg: #0a0a0b;
+      --fg-muted: #52525b;
+      --fg-subtle: #71717a;
+      --border: rgba(10, 10, 11, 0.08);
+      --border-strong: rgba(10, 10, 11, 0.16);
+      --accent: #A84DA8;
+      --accent-hover: #8c3b8c;
+      --accent-gold: #b8842e;
+      --accent-gold-rgb: 184, 132, 46;
+      --gradient-accent: linear-gradient(135deg, #A84DA8 0%, #ce6dce 100%);
+    }
+    html::before { display: none !important; }
+    body {
+      margin: 0;
+      min-height: 100svh;
+      display: flex;
+      flex-direction: column;
+      background: radial-gradient(circle at top left, rgba(var(--accent-rgb), 0.16), transparent 22%),
+        radial-gradient(circle at 92% 10%, rgba(var(--accent-2), 0.12), transparent 20%),
+        var(--bg);
+      color: var(--fg);
+      font-family: var(--font-sans);
+    }
+    .warp-bar {
+      position: relative;
+      z-index: 5;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 1.75rem clamp(1.5rem, 5vw, 4.5rem);
+    }
+    .warp-bar__brand {
+      font-family: var(--font-brand);
+      font-weight: 700;
+      font-size: 1.15rem;
+      letter-spacing: -0.015em;
+      color: var(--fg);
+      text-decoration: none;
+    }
+    .warp-bar__code {
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--fg-subtle);
+    }
+    .warp-main {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      padding: clamp(2.5rem, 6vw, 5rem) clamp(1.5rem, 5vw, 4.5rem);
+      position: relative;
+      z-index: 5;
+      text-align: left;
+    }
+    .warp-hero {
+      max-width: 1440px;
+      width: 100%;
+      margin-inline: auto;
+      display: grid;
+      justify-items: start;
+      gap: 1.35rem;
+    }
+    .warp-eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.65rem;
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      font-weight: 500;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--fg-muted);
+    }
+    .warp-eyebrow::before {
+      content: "";
+      width: 24px;
+      height: 1px;
+      background: var(--accent);
+    }
+    .warp-title {
+      margin: 0;
+      font-family: var(--font-display);
+      font-size: clamp(3.5rem, 7vw, 7.5rem);
+      font-weight: 700;
+      line-height: 0.98;
+      letter-spacing: -0.03em;
+      color: var(--fg);
+      text-align: left;
+    }
+    .warp-title .accent {
+      background: var(--gradient-accent);
+      -webkit-background-clip: text;
+      background-clip: text;
+      -webkit-text-fill-color: transparent;
+      color: transparent;
+    }
+    .warp-sub {
+      margin: 0 0 0.75rem;
+      max-width: 58ch;
+      font-size: clamp(1.05rem, 1.4vw, 1.3rem);
+      line-height: 1.45;
+      color: var(--fg-muted);
+      font-weight: 500;
+      text-align: left;
+    }
+    .warp-cta {
+      display: inline-flex;
+      justify-content: flex-start;
+      flex-wrap: wrap;
+      gap: 1rem;
+    }
+    .warp-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0.95rem 1.85rem;
+      border-radius: 999px;
+      font-size: 0.96rem;
+      font-weight: 600;
+      text-decoration: none;
+      cursor: pointer;
+      border: 1px solid transparent;
+      transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), background 180ms ease, border-color 180ms ease;
+    }
+    .warp-btn:hover { transform: translateY(-2px); }
+    .warp-btn--primary {
+      background: var(--accent);
+      color: var(--accent-fg);
+    }
+    .warp-btn--primary:hover { background: var(--accent-hover); }
+    .warp-btn--ghost {
+      background: transparent;
+      color: var(--fg);
+      border-color: var(--border-strong);
+    }
+    .warp-btn--ghost:hover { background: var(--surface); }
+    .warp-meta {
+      margin-top: 2.25rem;
+      display: flex;
+      justify-content: flex-start;
+      flex-wrap: wrap;
+      gap: 1.5rem 2.5rem;
+    }
+    .warp-meta__item {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 0.25rem;
+      position: relative;
+      padding: 0.25rem 0;
+    }
+    .warp-meta__item + .warp-meta__item::before {
+      content: "";
+      position: absolute;
+      left: -1.25rem;
+      top: 12%;
+      bottom: 12%;
+      width: 1px;
+      background: repeating-linear-gradient(180deg, var(--border-strong) 0 6px, transparent 6px 12px);
+    }
+    .warp-meta__val {
+      font-family: var(--font-mono);
+      font-size: clamp(0.95rem, 1.3vw, 1.15rem);
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      color: var(--fg);
+      max-width: min(36ch, 75vw);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .warp-meta__lbl {
+      font-size: 0.78rem;
+      color: var(--fg-subtle);
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+    }
+    .warp-foot {
+      position: relative;
+      z-index: 5;
+      padding: 1.5rem clamp(1.5rem, 5vw, 4.5rem);
+      border-top: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      font-size: 0.82rem;
+      color: var(--fg-subtle);
+    }
+    .warp-foot::before {
+      content: "";
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 3px;
+      background-image: repeating-linear-gradient(90deg, rgba(var(--accent-gold-rgb), 0.5) 0 6px, transparent 6px 16px);
+    }
+    @media (max-width: 720px) {
+      .warp-meta__item + .warp-meta__item::before { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <header class="warp-bar">
+    <a class="warp-bar__brand" href="{$safeHome}">{$safeBrand}</a>
+    <span class="warp-bar__code">{$e(GS_ENGINE_CODENAME)} · 404</span>
+  </header>
+
+  <main class="warp-main">
+    <section class="warp-hero">
+      <div class="warp-eyebrow">{$e($copy['eyebrow'])}</div>
+      <h1 class="warp-title">{$e($copy['prefix'])}<span class="accent">{$e($copy['accentWord'])}</span></h1>
+      <p class="warp-sub">{$e($copy['subtitle'])}</p>
+      <div class="warp-cta">
+        <a class="warp-btn warp-btn--primary" href="{$safeHome}">{$e($copy['homeBtn'])}</a>
+        <button type="button" class="warp-btn warp-btn--ghost" id="warp-404-back">{$e($copy['secondaryBtn'])}</button>
+      </div>
+      <div class="warp-meta">
+        <div class="warp-meta__item">
+          <span class="warp-meta__val">404</span>
+          <span class="warp-meta__lbl">{$e($copy['metaStatus'])}</span>
+        </div>
+        <div class="warp-meta__item">
+          <span class="warp-meta__val" title="{$safePath}">{$safePath}</span>
+          <span class="warp-meta__lbl">{$e($copy['metaPath'])}</span>
+        </div>
+        <div class="warp-meta__item">
+          <span class="warp-meta__val">{$e(GS_ENGINE_CODENAME)} v{$e(GS_ENGINE_VERSION)}</span>
+          <span class="warp-meta__lbl">{$e($copy['metaEngine'])}</span>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="warp-foot">
+    <span>{$safeBrand}</span>
+    <span>{$e(GS_ENGINE_NAME)}</span>
+  </footer>
+
+  <script>
+    (function () {
+      var b = document.getElementById('warp-404-back');
+      if (!b) return;
+      b.addEventListener('click', function () {
+        if (window.history.length > 1) {
+          window.history.back();
+        } else {
+          window.location.href = {$homeJs};
+        }
+      });
+    })();
+  </script>
+</body>
+</html>
+HTML;
+}
+
+function gs_send_404(?string $requestedPath = null, array $opts = []): never
+{
+    $path = gs_detect_request_path($requestedPath);
+
+    if (empty($opts['skipRedirects'])) {
+        gs_check_site_redirects($path);
+    }
+
+    while (ob_get_level() > 0) {
+        @ob_end_clean();
+    }
+
+    $accept = strtolower((string) ($_SERVER['HTTP_ACCEPT'] ?? ''));
+    $isApiPath = preg_match('#^/api(?:/|$)#i', $path) === 1;
+    $wantsJson = !empty($opts['json'])
+        || ($isApiPath && !str_contains($accept, 'text/html'))
+        || (str_contains($accept, 'application/json') && !str_contains($accept, 'text/html'));
+
+    header('X-Warp-Engine: ' . GS_ENGINE_CODENAME . '/' . GS_ENGINE_VERSION);
+    header('X-Robots-Tag: noindex, nofollow');
+
+    if ($wantsJson) {
+        gs_json([
+            'ok'     => false,
+            'status' => 404,
+            'error'  => 'Not Found',
+            'path'   => $path,
+            'engine' => GS_ENGINE_CODENAME,
+        ], 404);
+    }
+
+    http_response_code(404);
+    header('Content-Type: text/html; charset=utf-8');
+    header('Cache-Control: no-store, no-cache, must-revalidate');
+    echo gs_render_404($path, $opts);
+    exit;
 }

@@ -3298,3 +3298,28 @@ html[data-cms-preview="true"] .gs-splash {
   border-color: var(--border-strong);
   color: var(--fg);
 }
+.gs-footer__powered-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.3rem 0.85rem;
+  border-radius: 999px;
+  border: 1px solid rgba(var(--accent-rgb, 186, 82, 186), 0.38);
+  background: rgba(var(--accent-rgb, 186, 82, 186), 0.08);
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: var(--fg);
+  text-decoration: none;
+  transition: transform 0.18s ease, border-color 0.2s ease, background 0.2s ease;
+}
+.gs-footer__powered-btn:hover {
+  transform: scale(1.03);
+  border-color: rgba(var(--accent-rgb, 186, 82, 186), 0.7);
+  background: rgba(var(--accent-rgb, 186, 82, 186), 0.16);
+}
+.gs-footer__powered-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--accent, #ba52ba);
+}

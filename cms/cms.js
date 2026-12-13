@@ -242,6 +242,9 @@ async function uploadMediaFile(file, folder = 'backgrounds', onProgress = null) 
     if (!lastData.ok) {
       throw new Error(lastData.error || 'Upload fehlgeschlagen');
     }
+    if (lastData.mediaMeta) {
+      state.mediaMeta = lastData.mediaMeta;
+    }
     if (onProgress) {
       onProgress(Math.round(((i + 1) / totalChunks) * 100));
     }
@@ -304,6 +307,8 @@ async function loadAll() {
   state.membersEn = data.membersEn || { items: [] };
   state.journal = data.journal || [];
   state.images = data.images || [];
+  state.mediaTrash = data.mediaTrash || [];
+  state.mediaMeta = data.mediaMeta || {};
   state.submissions = data.submissions || [];
   state.changelog = data.changelog || { latestId: '', releases: [] };
   state.updateNotice = data.updateNotice || null;
@@ -316,6 +321,8 @@ async function loadAll() {
   state.masterConsent = Boolean(data.masterConsent);
   state.masterConsentAt = data.masterConsentAt || '';
   state.errorLogs = data.errorLogs || [];
+  state.activeSessions = data.activeSessions || [];
+  state.totpEnabled = Boolean(data.totpEnabled);
   state.users = data.users || [];
   state.systemSettings = data.systemSettings || { discord_webhook_url: '', discord_role_id: '', site_url: '' };
   renderApp();
@@ -429,17 +436,33 @@ async function saveAll() {
     }
     updateSaveBtn();
     const buildMsg = data.build?.ok ? ' · build.py ✓' : '';
-    const gemErrs = data.geminiSeo?.errors?.length || 0;
-    const gemMsg = gemErrs > 0
-      ? ` · ⚠ Gemini Fehler (${gemErrs})`
-      : (data.geminiSeo?.generated > 0 ? ` · Gemini SEO/GEO (${data.geminiSeo.generated} neu) ✓` : '');
-    toast('✓ Gespeichert (' + data.savedAt + ')' + buildMsg + gemMsg);
+    toast('✓ Gespeichert (' + data.savedAt + ')' + buildMsg);
     if (state.tab === 'journal' && state.editingJournalIdx !== null && state.journal[state.editingJournalIdx]) {
       const post = state.journal[state.editingJournalIdx];
       setPreviewFrameUrl(`/de/journal/${post.slug}?cms_preview=1`);
       renderSidebar();
     } else {
       syncPreview();
+    }
+
+    if (data.needsBgEnrich) {
+      fetch('/api/cms.php', {
+        method: 'POST',
+        keepalive: true,
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': state.csrf },
+        body: JSON.stringify({ action: 'run_bg_enrich', csrf: state.csrf }),
+      })
+        .then((r) => r.json())
+        .then((bg) => {
+          if (!bg?.ok) return;
+          if (bg.seoGeo) state.seoGeo = bg.seoGeo;
+          if (bg.mediaMeta) state.mediaMeta = bg.mediaMeta;
+          if (bg.projectsEn) state.projectsEn = bg.projectsEn;
+          if (Array.isArray(bg.journal) && !state.dirty) state.journal = bg.journal;
+          if (Array.isArray(bg.submissions)) state.submissions = bg.submissions;
+          if (bg.geminiSeo) state.lastGeminiStats = bg.geminiSeo;
+        })
+        .catch(() => {});
     }
   } else {
     updateSaveBtn();
@@ -567,6 +590,10 @@ function renderApp() {
           <label>Passwort</label>
           <input type="password" name="password" placeholder="••••••••" autocomplete="current-password" required />
         </div>
+        <div class="cms-field" id="cms-login-totp-wrap" style="display:none;">
+          <label>2FA-Code (Authenticator-App)</label>
+          <input type="text" name="totp_code" id="cms-login-totp" inputmode="numeric" maxlength="6" placeholder="123456" autocomplete="one-time-code" />
+        </div>
         <div id="cms-login-err" style="color:var(--danger); font-size:12px; display:${!oidcReady && oidcErr ? 'block' : 'none'};">${!oidcReady && oidcErr ? esc(oidcErr) : ''}</div>
         <button type="submit" class="btn ${oidcReady ? 'btn--secondary' : 'btn--primary'}" style="width:100%; margin-top:0.25rem;">Anmelden</button>
         <button type="button" id="cms-open-reset-btn" style="background:none; border:none; color:var(--fg-muted); font-size:12px; cursor:pointer; padding:0.15rem 0; text-align:center;">
@@ -632,12 +659,18 @@ function renderApp() {
           action: 'login',
           email: fd.get('email'),
           password: fd.get('password'),
+          totp_code: fd.get('totp_code') || '',
         }),
       });
       const data = await res.json();
       if (data.ok) {
         await loadAll();
       } else {
+        if (data.totp_required) {
+          const tw = document.getElementById('cms-login-totp-wrap');
+          if (tw) tw.style.display = 'flex';
+          document.getElementById('cms-login-totp')?.focus();
+        }
         const err = document.getElementById('cms-login-err');
         if (err) {
           err.style.display = 'block';
@@ -3988,9 +4021,12 @@ function renderInboxSidebar(sidebar) {
 
         <div class="cms-upload-box" style="background:var(--bg-card); border-color:var(--border);">
           <div style="display:flex; align-items:center; justify-content:space-between; gap:0.5rem;">
-            <span style="font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:0.06em; color:var(--accent); border:1px solid rgba(186,82,186,0.4); border-radius:99px; padding:0.15rem 0.55rem;">
-              ${esc(formLabels[sub.form_key] || sub.form_key)}
-            </span>
+            <div style="display:flex; align-items:center; gap:0.4rem; flex-wrap:wrap;">
+              <span style="font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:0.06em; color:var(--accent); border:1px solid rgba(186,82,186,0.4); border-radius:99px; padding:0.15rem 0.55rem;">
+                ${esc(formLabels[sub.form_key] || sub.form_key)}
+              </span>
+              ${fields._ai_tag ? `<span style="font-size:11px; font-weight:600; color:#2dcdff; border:1px solid rgba(45,205,255,0.35); border-radius:99px; padding:0.15rem 0.55rem;">${esc(fields._ai_tag)}</span>` : ''}
+            </div>
             <span style="font-size:11.5px; color:${sub.answered_at ? '#34d399' : '#fbbf24'}; font-weight:600;">
               ${sub.answered_at ? '✓ Beantwortet' : '● Offen / Unbeantwortet'}
             </span>
@@ -4005,7 +4041,7 @@ function renderInboxSidebar(sidebar) {
 
           <div style="display:flex; flex-direction:column; gap:0.65rem; margin-top:0.5rem; padding-top:0.65rem; border-top:1px solid var(--border);">
             ${Object.entries(fields).map(([k, v]) => {
-              if (v === '' || v === null || v === undefined) return '';
+              if (k === '_ai_tag' || v === '' || v === null || v === undefined) return '';
               const isEmail = k === 'email';
               return `
                 <div>
@@ -4025,9 +4061,17 @@ function renderInboxSidebar(sidebar) {
               ✉ Direkt per E-Mail antworten (${esc(sub.email)})
             </a>
           ` : ''}
-          <a href="/api/cms.php?action=submission_pdf&id=${encodeURIComponent(sub.id)}" target="_blank" rel="noopener" class="btn btn--secondary btn--sm" style="width:100%; justify-content:center; text-decoration:none;">
+          <a href="/api/cms.php?action=submission_pdf&id=${encodeURIComponent(sub.id)}" download="anfrage-${encodeURIComponent(sub.id)}.pdf" class="btn btn--secondary btn--sm" style="width:100%; justify-content:center; text-decoration:none;">
             ${ci('download', 13)} Als PDF exportieren (1-Klick)
           </a>
+          ${sub.email ? `
+            <a href="/api/cms.php?action=dsgvo_export&email=${encodeURIComponent(sub.email)}" download="dsgvo-auskunft.pdf" class="btn btn--secondary btn--sm" style="width:100%; justify-content:center; text-decoration:none;">
+              ${ci('shield', 13)} DSGVO-Datenauskunft (Art. 15 PDF)
+            </a>
+          ` : ''}
+          <button type="button" class="btn btn--secondary btn--sm" id="cms-dsgvo-anon-sub" style="width:100%; justify-content:center;">
+            DSGVO anonymisieren
+          </button>
           <button type="button" class="btn btn--secondary btn--sm" id="cms-toggle-sub-answered" style="width:100%; justify-content:center;">
             ${sub.answered_at ? 'Als unbeantwortet markieren' : '✓ Als beantwortet markieren'}
           </button>
@@ -4040,6 +4084,21 @@ function renderInboxSidebar(sidebar) {
       document.getElementById('cms-back-subs')?.addEventListener('click', () => {
         state.viewingSubmissionId = null;
         renderInboxSidebar(sidebar);
+      });
+
+      document.getElementById('cms-dsgvo-anon-sub')?.addEventListener('click', async () => {
+        if (!confirm('Personenbezogene Daten dieser Einsendung nach DSGVO anonymisieren?')) return;
+        const res = await fetch('/api/cms.php', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': state.csrf },
+          body: JSON.stringify({ action: 'dsgvo_anonymize', csrf: state.csrf, id: sub.id }),
+        });
+        const data = await res.json();
+        if (data.ok) {
+          state.submissions = data.submissions || [];
+          toast('✓ Einsendung nach DSGVO anonymisiert');
+          renderInboxSidebar(sidebar);
+        }
       });
 
       document.getElementById('cms-toggle-sub-answered')?.addEventListener('click', async () => {
@@ -4285,14 +4344,14 @@ function renderInboxSidebar(sidebar) {
           />
         </div>
         <div class="cms-field">
-          <label>Compute Key (Secret)</label>
+          <label>Zugangs-Passwort / Compute Key</label>
           <input
             type="password"
             id="cms-sys-cloud-secret"
             value=""
-            placeholder="${sys.cloud_core_secret_set ? '•••••••• (Secret sicher auf Server gespeichert — leer lassen zum Behalten)' : 'X-GS-Compute-Key...'}"
+            placeholder="${sys.cloud_core_secret_set ? '•••••••• (Zugangs-Passwort sicher gespeichert — leer lassen zum Behalten)' : 'gsc_... (persönliches Cloud-Core-Passwort)'}"
           />
-          <span class="hint">${sys.cloud_core_last_backup ? `Letztes tägliches Cloud-Backup: <strong>${esc(sys.cloud_core_last_backup)}</strong>` : 'Tägliche Backups laufen automatisch beim ersten Speichern pro Tag.'}</span>
+          <span class="hint">${sys.cloud_core_last_backup ? `Letztes tägliches Cloud-Backup: <strong>${esc(sys.cloud_core_last_backup)}</strong>` : 'Persönliches Cloud-Core-Passwort (wird vom Gamet Studios Server vergeben). Tägliche Backups laufen automatisch beim ersten Speichern pro Tag.'}</span>
         </div>
       </div>
 
@@ -4322,6 +4381,32 @@ function renderInboxSidebar(sidebar) {
         </div>
       </div>
 
+      <div class="cms-upload-box" style="margin-bottom:0.75rem;">
+        <div style="font-size:13px; font-weight:600; color:#fff; display:flex; align-items:center; gap:0.4rem;">${ci('shield', 15)} DSGVO-Automatik (Postfach-Aufbewahrung)</div>
+        <p style="font-size:12px; color:var(--fg-muted); line-height:1.5; margin:0;">
+          Anonymisiert oder löscht alte Kontaktanfragen und Bewerbungen automatisch nach Ablauf der Frist.
+        </p>
+        <div class="cms-grid-2">
+          <div class="cms-field">
+            <label>Aufbewahrungsfrist</label>
+            <select id="cms-sys-dsgvo-days">
+              <option value="0" ${(sys.dsgvo_retention_days || '0') === '0' ? 'selected' : ''}>Deaktiviert (Manuell)</option>
+              <option value="30" ${sys.dsgvo_retention_days === '30' ? 'selected' : ''}>30 Tage</option>
+              <option value="90" ${sys.dsgvo_retention_days === '90' ? 'selected' : ''}>90 Tage</option>
+              <option value="180" ${sys.dsgvo_retention_days === '180' ? 'selected' : ''}>180 Tage</option>
+              <option value="365" ${sys.dsgvo_retention_days === '365' ? 'selected' : ''}>365 Tage</option>
+            </select>
+          </div>
+          <div class="cms-field">
+            <label>Aktion nach Ablauf</label>
+            <select id="cms-sys-dsgvo-mode">
+              <option value="anonymize" ${(sys.dsgvo_mode || 'anonymize') === 'anonymize' ? 'selected' : ''}>Anonymisieren</option>
+              <option value="delete" ${sys.dsgvo_mode === 'delete' ? 'selected' : ''}>Endgültig löschen</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
       <div style="display:flex; flex-direction:column; gap:0.45rem;">
         <button type="button" class="btn btn--primary btn--sm" id="cms-save-webhook-btn" style="width:100%; justify-content:center;">
           ✓ Einstellungen (Webhook, Turnstile, Gemini, Cloud Core &amp; SMTP) speichern
@@ -4347,9 +4432,11 @@ function renderInboxSidebar(sidebar) {
       state.systemSettings.smtp_from = (document.getElementById('cms-sys-smtp-from')?.value || 'noreply@gametstudios.media').trim();
       state.systemSettings.smtp_user = (document.getElementById('cms-sys-smtp-user')?.value || '').trim();
       state.systemSettings.smtp_pass = (document.getElementById('cms-sys-smtp-pass')?.value || '').trim();
+      state.systemSettings.dsgvo_retention_days = (document.getElementById('cms-sys-dsgvo-days')?.value || '0').trim();
+      state.systemSettings.dsgvo_mode = (document.getElementById('cms-sys-dsgvo-mode')?.value || 'anonymize').trim();
     };
 
-    ['cms-sys-webhook-url', 'cms-sys-role-id', 'cms-sys-site-url', 'cms-sys-ts-site', 'cms-sys-ts-secret', 'cms-sys-gemini-key', 'cms-sys-cloud-url', 'cms-sys-cloud-secret', 'cms-sys-smtp-host', 'cms-sys-smtp-port', 'cms-sys-smtp-enc', 'cms-sys-smtp-from', 'cms-sys-smtp-user', 'cms-sys-smtp-pass'].forEach((id) => {
+    ['cms-sys-webhook-url', 'cms-sys-role-id', 'cms-sys-site-url', 'cms-sys-ts-site', 'cms-sys-ts-secret', 'cms-sys-gemini-key', 'cms-sys-cloud-url', 'cms-sys-cloud-secret', 'cms-sys-smtp-host', 'cms-sys-smtp-port', 'cms-sys-smtp-enc', 'cms-sys-smtp-from', 'cms-sys-smtp-user', 'cms-sys-smtp-pass', 'cms-sys-dsgvo-days', 'cms-sys-dsgvo-mode'].forEach((id) => {
       document.getElementById(id)?.addEventListener('input', () => {
         syncSysInputs();
         markDirty();
@@ -4381,7 +4468,7 @@ function renderInboxSidebar(sidebar) {
       if (data.ok) {
         state.systemSettings = data.systemSettings || state.systemSettings;
         toast('✓ Einstellungen & Gemini Key gespeichert');
-        renderInboxView();
+        renderInboxSidebar(sidebar);
       } else {
         toast('Fehler: ' + (data.error || 'Unbekannt'));
       }
@@ -4414,7 +4501,7 @@ function renderInboxSidebar(sidebar) {
             if (fb) fb.innerHTML = `<span style="color:var(--danger);">⚠ Gemini-Fehler: ${esc(st.errors[0])}</span>`;
           } else {
             toast(`✓ Gemini: ${st.generated || 0} neu, ${st.cached || 0} im Cache`);
-            renderInboxView();
+            renderInboxSidebar(sidebar);
             return;
           }
         } else if (fb) {
@@ -5495,6 +5582,51 @@ function renderFrameworkSidebar(sidebar) {
       </details>
 
       <details class="cms-acc">
+        <summary><span style="display:inline-flex;align-items:center;gap:0.4rem;">${ci('shield', 14)} 2FA &amp; Aktive Sessions (${(state.activeSessions || []).length})</span><span>▾</span></summary>
+        <div class="cms-acc__body">
+          <div style="padding:0.65rem; border:1px solid var(--border); border-radius:8px; background:var(--bg-card); margin-bottom:0.75rem;">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem; margin-bottom:0.45rem;">
+              <strong style="font-size:12.5px;">Authenticator-App (TOTP 2FA)</strong>
+              <span style="font-size:11px; font-weight:700; color:${state.totpEnabled ? '#4ade80' : 'var(--fg-muted)'};">${state.totpEnabled ? 'Aktiv' : 'Aus'}</span>
+            </div>
+            ${(state.user?.auth_provider || 'local') !== 'local'
+              ? `<p style="font-size:11.5px; color:var(--fg-muted); margin:0;">Du bist über Authentik SSO angemeldet — 2FA wird dort zentral verwaltet.</p>`
+              : state.totpEnabled
+                ? `<div style="display:flex; gap:0.4rem;">
+                     <input type="password" id="cms-totp-dis-pw" placeholder="Passwort zur Bestätigung" style="flex:1; font-size:12px;" />
+                     <button type="button" class="btn btn--secondary btn--sm" id="cms-totp-disable-btn" style="color:var(--danger);">2FA deaktivieren</button>
+                   </div>`
+                : `<button type="button" class="btn btn--primary btn--sm" id="cms-totp-setup-btn" style="width:100%; justify-content:center;">2FA einrichten (Authenticator-App)</button>
+                   <div id="cms-totp-setup-box" style="display:none; margin-top:0.6rem; font-size:12px;">
+                     <div style="color:var(--fg-muted); margin-bottom:0.35rem;">Secret in deiner App (Google/Apple Authenticator, 1Password) eintragen:</div>
+                     <code id="cms-totp-secret-val" style="display:block; padding:0.4rem; background:var(--bg); border-radius:6px; margin-bottom:0.45rem; word-break:break-all;"></code>
+                     <div style="display:flex; gap:0.4rem;">
+                       <input type="text" id="cms-totp-verify-code" maxlength="6" inputmode="numeric" placeholder="6-stelliger Code" style="flex:1; font-size:12px;" />
+                       <button type="button" class="btn btn--primary btn--sm" id="cms-totp-enable-btn">Aktivieren</button>
+                     </div>
+                   </div>`
+            }
+          </div>
+
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.45rem;">
+            <strong style="font-size:12px;">Eingeloggte Geräte</strong>
+            <button type="button" class="btn btn--secondary btn--sm" id="cms-revoke-other-sessions">Alle anderen abmelden</button>
+          </div>
+          <div style="display:flex; flex-direction:column; gap:0.35rem; max-height:220px; overflow:auto;">
+            ${(state.activeSessions || []).map((ses) => `
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem; font-size:11px; padding:0.4rem 0.55rem; border-radius:6px; background:var(--bg-card);">
+                <div style="min-width:0;">
+                  <div><strong>${esc(ses.userName || ses.userEmail)}</strong> ${ses.isCurrent ? '<span style="color:#4ade80; font-weight:700;">(Dieses Gerät)</span>' : ''}</div>
+                  <div style="color:var(--fg-muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">IP ${esc(ses.ip)} · ${esc(String(ses.lastSeen || '').slice(0, 19).replace('T', ' '))}</div>
+                </div>
+                ${ses.isCurrent ? '' : `<button type="button" class="btn btn--secondary btn--sm" data-revoke-session="${ses.id}" style="color:var(--danger);">Beenden</button>`}
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      </details>
+
+      <details class="cms-acc">
         <summary><span style="display:inline-flex;align-items:center;gap:0.4rem;">${ci('warning', 14)} Error-Log (${(state.errorLogs || []).length})</span><span>▾</span></summary>
         <div class="cms-acc__body">
           <div style="display:flex; justify-content:flex-end; margin-bottom:0.45rem;">
@@ -5511,6 +5643,87 @@ function renderFrameworkSidebar(sidebar) {
         </div>
       </details>
     `;
+
+    document.getElementById('cms-totp-setup-btn')?.addEventListener('click', async () => {
+      const res = await fetch('/api/cms.php', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': state.csrf },
+        body: JSON.stringify({ action: 'setup_totp', csrf: state.csrf }),
+      });
+      const d = await res.json();
+      if (d.ok) {
+        const box = document.getElementById('cms-totp-setup-box');
+        const sec = document.getElementById('cms-totp-secret-val');
+        if (box) box.style.display = 'block';
+        if (sec) sec.textContent = d.secret;
+      } else {
+        toast('❌ ' + (d.error || '2FA Setup fehlgeschlagen'));
+      }
+    });
+
+    document.getElementById('cms-totp-enable-btn')?.addEventListener('click', async () => {
+      const code = (document.getElementById('cms-totp-verify-code')?.value || '').trim();
+      const res = await fetch('/api/cms.php', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': state.csrf },
+        body: JSON.stringify({ action: 'verify_enable_totp', csrf: state.csrf, code }),
+      });
+      const d = await res.json();
+      if (d.ok) {
+        state.totpEnabled = true;
+        toast('✓ 2FA (Authenticator-App) aktiviert');
+        renderFrameworkSidebar(sidebar);
+      } else {
+        toast('❌ ' + (d.error || 'Code ungültig'));
+      }
+    });
+
+    document.getElementById('cms-totp-disable-btn')?.addEventListener('click', async () => {
+      const password = document.getElementById('cms-totp-dis-pw')?.value || '';
+      const res = await fetch('/api/cms.php', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': state.csrf },
+        body: JSON.stringify({ action: 'disable_totp', csrf: state.csrf, password }),
+      });
+      const d = await res.json();
+      if (d.ok) {
+        state.totpEnabled = false;
+        toast('✓ 2FA deaktiviert');
+        renderFrameworkSidebar(sidebar);
+      } else {
+        toast('❌ ' + (d.error || 'Deaktivierung fehlgeschlagen'));
+      }
+    });
+
+    document.getElementById('cms-revoke-other-sessions')?.addEventListener('click', async () => {
+      const res = await fetch('/api/cms.php', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': state.csrf },
+        body: JSON.stringify({ action: 'revoke_session', csrf: state.csrf, id: 'others' }),
+      });
+      const d = await res.json();
+      if (d.ok) {
+        state.activeSessions = d.activeSessions || [];
+        toast('✓ Alle anderen Geräte abgemeldet');
+        renderFrameworkSidebar(sidebar);
+      }
+    });
+
+    body.querySelectorAll('[data-revoke-session]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const res = await fetch('/api/cms.php', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': state.csrf },
+          body: JSON.stringify({ action: 'revoke_session', csrf: state.csrf, id: btn.getAttribute('data-revoke-session') }),
+        });
+        const d = await res.json();
+        if (d.ok) {
+          state.activeSessions = d.activeSessions || [];
+          toast('✓ Session beendet');
+          renderFrameworkSidebar(sidebar);
+        }
+      });
+    });
 
     document.getElementById('cms-clear-errlogs-btn')?.addEventListener('click', async () => {
       const res = await fetch('/api/cms.php', {
@@ -5606,6 +5819,20 @@ function renderMediaSidebar(sidebar) {
   });
 
   const isVid = (img) => img.type === 'video' || /\.(mp4|webm|mov)$/i.test(img.url);
+  const trashItems = state.mediaTrash || [];
+  const mediaMeta = state.mediaMeta || {};
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const in14DaysStr = new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10);
+  const getLicBadge = (url) => {
+    const m = mediaMeta[url];
+    if (!m) return '';
+    if (m.expiresAt) {
+      if (m.expiresAt < todayStr) return `<span style="color:#f87171; font-size:10.5px; font-weight:700;">Lizenz abgelaufen</span>`;
+      if (m.expiresAt <= in14DaysStr) return `<span style="color:#fbbf24; font-size:10.5px; font-weight:700;">Läuft bald ab</span>`;
+    }
+    if (m.license || m.author) return `<span style="color:var(--fg-muted); font-size:10.5px;">${esc(m.license || m.author)}</span>`;
+    return '';
+  };
 
   const renderMediaCard = (img) => `
     <div class="cms-acc" draggable="true" data-drag-media="${esc(img.url)}" data-drag-folder="${esc(img.folder)}" style="padding:0.55rem; display:flex; flex-direction:column; gap:0.45rem; min-width:0; overflow:hidden; cursor:grab; ${unusedSet.has(img.url) ? 'border-color:rgba(245,158,11,0.45);' : ''}">
@@ -5614,15 +5841,17 @@ function renderMediaSidebar(sidebar) {
         : `<img src="${esc(img.url)}" alt="${esc(img.name)}" style="width:100%; height:130px; object-fit:cover; border-radius:6px; background:var(--bg-elev-2); display:block;" loading="lazy" decoding="async" />`
       }
       <div style="font-size:12px; font-weight:600; color:#fff; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${esc(img.name)}">${esc(img.name)}</div>
-      <div style="display:flex; justify-content:space-between; align-items:center; font-size:10.5px; color:var(--fg-subtle);">
+      <div style="display:flex; justify-content:space-between; align-items:center; font-size:10.5px; color:var(--fg-subtle); gap:0.35rem; flex-wrap:wrap;">
         <span>${esc(img.folder)}</span>
+        ${getLicBadge(img.url)}
         ${unusedSet.has(img.url)
           ? `<span style="color:#fbbf24; display:inline-flex; align-items:center; gap:0.2rem;">${ci('warning', 11)} Ungenutzt</span>`
           : `<span style="color:#4ade80;">Aktiv</span>`}
       </div>
       <div style="display:flex; gap:0.3rem; min-width:0;">
-        <button type="button" class="btn btn--secondary btn--sm" data-copy-img="${esc(img.url)}" title="Pfad kopieren" style="flex:1; min-width:0; font-size:11px; padding:0.32rem 0.4rem;">${ci('copy', 12)} Kopieren</button>
-        <button type="button" class="btn btn--secondary btn--sm" data-del-img="${esc(img.url)}" data-del-img-name="${esc(img.name)}" title="Datei endgültig löschen" style="flex-shrink:0; font-size:11px; padding:0.32rem 0.5rem; color:var(--danger);">${ci('trash', 12)}</button>
+        <button type="button" class="btn btn--secondary btn--sm" data-copy-img="${esc(img.url)}" title="Pfad kopieren" style="flex:1; min-width:0; font-size:11px; padding:0.32rem 0.4rem;">${ci('copy', 12)} Pfad</button>
+        <button type="button" class="btn btn--secondary btn--sm" data-license-img="${esc(img.url)}" title="Copyright &amp; Lizenz-Ablauf bearbeiten" style="flex-shrink:0; font-size:11px; padding:0.32rem 0.45rem;">${ci('shield', 12)}</button>
+        <button type="button" class="btn btn--secondary btn--sm" data-del-img="${esc(img.url)}" data-del-img-name="${esc(img.name)}" title="In Papierkorb verschieben (30 Tage)" style="flex-shrink:0; font-size:11px; padding:0.32rem 0.5rem; color:var(--danger);">${ci('trash', 12)}</button>
       </div>
     </div>
   `;
@@ -5632,14 +5861,15 @@ function renderMediaSidebar(sidebar) {
       ${img.isVideo || isVid(img)
         ? `<video src="${esc(img.url)}" muted style="width:40px; height:40px; object-fit:cover; border-radius:6px; background:#000;"></video>`
         : `<img src="${esc(img.url)}" alt="${esc(img.name)}" loading="lazy" style="width:40px; height:40px; object-fit:cover; border-radius:6px; background:#0a0a0c;" />`}
-      <div style="min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:600; color:#fff;">${esc(img.name)}</div>
+      <div style="min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:600; color:#fff;">${esc(img.name)} ${getLicBadge(img.url)}</div>
       <div style="min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-family:var(--font-mono); font-size:11px; color:var(--fg-muted);">${esc(img.url)}</div>
       <div>${unusedSet.has(img.url)
         ? `<span style="color:#fbbf24; font-size:11px; display:inline-flex; align-items:center; gap:0.2rem;">${ci('warning', 12)} Ungenutzt</span>`
         : `<span style="color:#4ade80; font-size:11px; display:inline-flex; align-items:center; gap:0.2rem;">${ci('check', 12)} Aktiv</span>`}</div>
       <div style="display:flex; justify-content:flex-end; gap:0.3rem;">
         <button type="button" class="btn btn--secondary btn--sm" data-copy-img="${esc(img.url)}" style="font-size:11px; padding:0.28rem 0.55rem;">${ci('copy', 12)} Pfad</button>
-        <button type="button" class="btn btn--secondary btn--sm" data-del-img="${esc(img.url)}" data-del-img-name="${esc(img.name)}" style="font-size:11px; padding:0.28rem 0.45rem; color:var(--danger);">${ci('trash', 12)}</button>
+        <button type="button" class="btn btn--secondary btn--sm" data-license-img="${esc(img.url)}" title="Lizenz &amp; Copyright" style="font-size:11px; padding:0.28rem 0.45rem;">${ci('shield', 12)}</button>
+        <button type="button" class="btn btn--secondary btn--sm" data-del-img="${esc(img.url)}" data-del-img-name="${esc(img.name)}" title="In Papierkorb verschieben" style="font-size:11px; padding:0.28rem 0.45rem; color:var(--danger);">${ci('trash', 12)}</button>
       </div>
     </div>
   `;
@@ -5705,6 +5935,10 @@ function renderMediaSidebar(sidebar) {
               </button>
             `;
           }).join('')}
+          <button type="button" class="cms-media-tree-btn ${activeFilter === 'trash' ? 'is-active' : ''}" data-media-folder-pick="trash" style="margin-top:0.25rem; border-top:1px solid var(--border); padding-top:0.55rem;">
+            <span style="display:inline-flex; align-items:center; gap:0.4rem; color:var(--danger);">${ci('trash', 14)} Papierkorb (30T)</span>
+            <span style="font-size:11px; opacity:0.75;">${trashItems.length}</span>
+          </button>
         </div>
 
         <form id="cms-upload-form" class="cms-upload-box" style="padding:0.85rem;">
@@ -5723,11 +5957,37 @@ function renderMediaSidebar(sidebar) {
       </div>
 
       <div>
-        ${viewMode === 'list'
-          ? renderFolderListView()
-          : (filteredItems.length === 0
-              ? `<div class="cms-upload-box" style="text-align:center; padding:2.5rem 1rem; color:var(--fg-muted);">Keine Dateien in dieser Ansicht gefunden.</div>`
-              : `<div class="cms-media-gallery">${filteredItems.map(renderMediaCard).join('')}</div>`)
+        ${activeFilter === 'trash'
+          ? `<div class="cms-upload-box" style="padding:1rem;">
+               <div style="display:flex; justify-content:space-between; align-items:center; gap:0.75rem; margin-bottom:0.75rem;">
+                 <div>
+                   <div style="font-weight:700; font-size:14px;">Medien-Papierkorb (30 Tage Wiederherstellung)</div>
+                   <div style="font-size:12px; color:var(--fg-muted);">Dateien werden nach 30 Tagen automatisch endgültig gelöscht.</div>
+                 </div>
+                 ${trashItems.length ? `<button type="button" class="btn btn--secondary btn--sm" id="cms-purge-all-trash" style="color:var(--danger);">Papierkorb leeren</button>` : ''}
+               </div>
+               ${trashItems.length === 0
+                 ? `<div style="padding:2rem; text-align:center; color:var(--fg-muted); font-size:12.5px;">Der Papierkorb ist leer.</div>`
+                 : `<div style="display:flex; flex-direction:column; gap:0.45rem;">
+                      ${trashItems.map((t) => `
+                        <div style="display:flex; justify-content:space-between; align-items:center; gap:0.75rem; padding:0.55rem 0.75rem; border:1px solid var(--border); border-radius:8px; background:var(--bg-card);">
+                          <div style="min-width:0;">
+                            <div style="font-weight:600; font-size:12.5px;">${esc(t.name)}</div>
+                            <div style="font-size:11px; color:var(--fg-muted); font-family:var(--font-mono);">${esc(t.url)} · gelöscht am ${esc(String(t.trashedAt || '').slice(0, 10))}</div>
+                          </div>
+                          <div style="display:flex; gap:0.35rem; flex-shrink:0;">
+                            <button type="button" class="btn btn--primary btn--sm" data-restore-trash="${esc(t.id)}">Wiederherstellen</button>
+                            <button type="button" class="btn btn--secondary btn--sm" data-purge-trash="${esc(t.id)}" style="color:var(--danger);">Endgültig</button>
+                          </div>
+                        </div>
+                      `).join('')}
+                    </div>`}
+             </div>`
+          : (viewMode === 'list'
+              ? renderFolderListView()
+              : (filteredItems.length === 0
+                  ? `<div class="cms-upload-box" style="text-align:center; padding:2.5rem 1rem; color:var(--fg-muted);">Keine Dateien in dieser Ansicht gefunden.</div>`
+                  : `<div class="cms-media-gallery">${filteredItems.map(renderMediaCard).join('')}</div>`))
         }
       </div>
     </div>
@@ -5870,7 +6130,7 @@ function renderMediaSidebar(sidebar) {
     btn.addEventListener('click', async () => {
       const url = btn.getAttribute('data-del-img') || '';
       const name = btn.getAttribute('data-del-img-name') || url;
-      if (!confirm(`Medium „${name}“ wirklich endgültig vom Server löschen?`)) return;
+      if (!confirm(`Medium „${name}“ in den Papierkorb verschieben? (30 Tage wiederherstellbar)`)) return;
       try {
         const res = await fetch('/api/cms.php', {
           method: 'POST',
@@ -5886,11 +6146,135 @@ function renderMediaSidebar(sidebar) {
           throw new Error(data.error || 'Löschen fehlgeschlagen');
         }
         state.images = data.images || [];
-        toast('✓ Datei gelöscht: ' + name);
+        state.mediaTrash = data.mediaTrash || [];
+        toast('✓ In Papierkorb verschoben (30 Tage): ' + name);
         renderSidebar();
       } catch (err) {
         toast('Fehler: ' + err.message);
       }
+    });
+  });
+
+  sidebar.querySelectorAll('[data-restore-trash]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const id = btn.getAttribute('data-restore-trash') || '';
+      const res = await fetch('/api/cms.php', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': state.csrf },
+        body: JSON.stringify({ action: 'restore_media', csrf: state.csrf, id }),
+      });
+      const data = await res.json();
+      if (data.ok) {
+        state.images = data.images || [];
+        state.mediaTrash = data.mediaTrash || [];
+        toast('✓ Datei wiederhergestellt');
+        renderSidebar();
+      } else {
+        toast('Fehler: ' + (data.error || 'Wiederherstellung fehlgeschlagen'));
+      }
+    });
+  });
+
+  sidebar.querySelectorAll('[data-purge-trash]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const id = btn.getAttribute('data-purge-trash') || '';
+      if (!confirm('Datei endgültig vom Server löschen?')) return;
+      const res = await fetch('/api/cms.php', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': state.csrf },
+        body: JSON.stringify({ action: 'purge_media', csrf: state.csrf, id }),
+      });
+      const data = await res.json();
+      if (data.ok) {
+        state.mediaTrash = data.mediaTrash || [];
+        toast('✓ Endgültig gelöscht');
+        renderSidebar();
+      }
+    });
+  });
+
+  document.getElementById('cms-purge-all-trash')?.addEventListener('click', async () => {
+    if (!confirm('Gesamten Papierkorb unwiderruflich leeren?')) return;
+    const res = await fetch('/api/cms.php', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': state.csrf },
+      body: JSON.stringify({ action: 'purge_media', csrf: state.csrf, id: 'all' }),
+    });
+    const data = await res.json();
+    if (data.ok) {
+      state.mediaTrash = [];
+      toast('✓ Papierkorb geleert');
+      renderSidebar();
+    }
+  });
+
+  sidebar.querySelectorAll('[data-license-img]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const url = btn.getAttribute('data-license-img') || '';
+      const cur = (state.mediaMeta || {})[url] || {};
+      document.getElementById('cms-lic-modal')?.remove();
+      const modal = document.createElement('div');
+      modal.id = 'cms-lic-modal';
+      modal.className = 'cms-modal';
+      modal.innerHTML = `
+        <div class="cms-modal__backdrop"></div>
+        <div class="cms-modal__card" style="width:min(440px, 94vw); padding:1.25rem;">
+          <div class="cms-modal__head" style="margin-bottom:0.85rem;">
+            <h3 style="margin:0; font-size:16px;">Lizenz &amp; Copyright</h3>
+            <button type="button" class="cms-modal__close" id="cms-lic-close">✕</button>
+          </div>
+          <div style="font-size:11px; color:var(--fg-muted); font-family:var(--font-mono); margin-bottom:0.85rem; word-break:break-all;">${esc(url)}</div>
+          <div class="cms-field" style="margin-bottom:0.65rem;">
+            <label>Alt-Text (Barrierefreiheit &amp; SEO — automatisch von Gemini ergänzt)</label>
+            <input type="text" id="cms-lic-alt" value="${esc(cur.alt || '')}" placeholder="Kurze sachliche Bildbeschreibung..." />
+          </div>
+          <div class="cms-field" style="margin-bottom:0.65rem;">
+            <label>Rechteinhaber / Urheber</label>
+            <input type="text" id="cms-lic-author" value="${esc(cur.author || '')}" placeholder="z. B. Gamet Studios / Unsplash" />
+          </div>
+          <div class="cms-field" style="margin-bottom:0.65rem;">
+            <label>Lizenztyp</label>
+            <input type="text" id="cms-lic-type" value="${esc(cur.license || '')}" placeholder="z. B. Eigenproduktion, CC-BY 4.0, Stock" />
+          </div>
+          <div class="cms-field" style="margin-bottom:1rem;">
+            <label>Ablaufdatum (optional)</label>
+            <input type="date" id="cms-lic-exp" value="${esc(cur.expiresAt || '')}" />
+          </div>
+          <div style="display:flex; justify-content:flex-end; gap:0.45rem;">
+            <button type="button" class="btn btn--secondary btn--sm" id="cms-lic-cancel">Abbrechen</button>
+            <button type="button" class="btn btn--primary btn--sm" id="cms-lic-save">Speichern</button>
+          </div>
+        </div>
+      `;
+      document.body.appendChild(modal);
+      const close = () => modal.remove();
+      document.getElementById('cms-lic-close')?.addEventListener('click', close);
+      document.getElementById('cms-lic-cancel')?.addEventListener('click', close);
+      modal.querySelector('.cms-modal__backdrop')?.addEventListener('click', close);
+      document.getElementById('cms-lic-save')?.addEventListener('click', async () => {
+        const res = await fetch('/api/cms.php', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': state.csrf },
+          body: JSON.stringify({
+            action: 'save_media_meta',
+            csrf: state.csrf,
+            url,
+            alt: document.getElementById('cms-lic-alt')?.value || '',
+            author: document.getElementById('cms-lic-author')?.value || '',
+            license: document.getElementById('cms-lic-type')?.value || '',
+            expiresAt: document.getElementById('cms-lic-exp')?.value || '',
+          }),
+        });
+        const data = await res.json();
+        if (data.ok) {
+          state.mediaMeta = data.mediaMeta || {};
+          toast('✓ Lizenz-Metadaten gespeichert');
+          close();
+          renderSidebar();
+        } else {
+          toast('❌ ' + (data?.error || 'Speichern fehlgeschlagen'));
+        }
+      });
     });
   });
 }

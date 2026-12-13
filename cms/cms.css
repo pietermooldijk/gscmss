@@ -58,6 +58,52 @@ html[data-theme="light"] .cms-onb-overlay {
   animation: cmsOnbCardUp 420ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
+.cms-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 99995;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+}
+.cms-modal__backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(6, 6, 9, 0.72);
+  backdrop-filter: blur(8px);
+}
+.cms-modal__card {
+  position: relative;
+  z-index: 1;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 16px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+  max-height: 90vh;
+  overflow: auto;
+}
+.cms-modal__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+.cms-modal__close {
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--fg-muted);
+  cursor: pointer;
+  padding: 0.25rem 0.5rem;
+  font-size: 13px;
+  line-height: 1;
+}
+.cms-modal__close:hover {
+  color: var(--fg);
+  border-color: var(--border-strong);
+}
+
 html,
 body {
   height: 100vh;
